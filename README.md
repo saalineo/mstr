@@ -250,6 +250,9 @@ cmake -S . -B build -DMSTR_FUZZ=ON -DCMAKE_C_COMPILER=clang ...   # libFuzzer ha
 cmake -S . -B build -DMSTR_BENCH=ON && cmake --build build --target bench && build/bench
 ```
 
+The CMake build enables link-time optimization by default. Set `-DMSTR_LTO=OFF` for a
+toolchain that does not support it.
+
 ## Performance, honestly
 
 Measured on an i5-11400H, gcc 16 `-O2`, against vendored SDS and hand-written C
@@ -274,7 +277,7 @@ Measured on an i5-11400H, gcc 16 `-O2`, against vendored SDS and hand-written C
 **What this says:** mstr removes every `malloc`/`free` from these tasks (the arena is reclaimed by the scope),
 and it is on par with SDS on throughput. It is **not faster than careful hand-written C**, which wins by 4 to 9x
 on these micro-tasks; `mstr_each` is even slower than a version that calls `malloc` 21 times. The cost
-is the by-value 24-byte representation and non-inlined library calls. You buy memory safety and
+is the by-value 24-byte representation and, without LTO, non-inlined library calls. You buy memory safety and
 simplicity, not speed. `MSTR_PIPE` halves the bytes still held after a chain (112 vs 224 here) but
 does **not** reduce the number of arena allocations, and costs about 19% more time.
 

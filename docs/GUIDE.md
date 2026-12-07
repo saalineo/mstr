@@ -43,6 +43,14 @@ add_subdirectory(mstr)                       # path to this repository
 target_link_libraries(your_target PRIVATE mstr)
 ```
 
+The bundled CMake build enables link-time optimization by default, so its callers can
+be inlined into `mstr` operations. If `your_target` is declared outside this project,
+enable IPO on it too:
+
+```cmake
+set_property(TARGET your_target PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
+```
+
 For development, build with `-DMSTR_CHECKED` (see [section 14](#14-checked-mode-finding-your-mistakes)).
 Link with `-pthread` if you use threads.
 
