@@ -30,7 +30,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y valgrind
-      - run: cmake -S . -B build -DCMAKE_C_COMPILER=gcc -DMSTR_CHECKED=ON && cmake --build build -j
+      - run: cmake -S . -B build -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ -DMSTR_CHECKED=ON && cmake --build build -j
       # Fast single-process tests only: test_m5 (1.5M checks) and the fork-based death/alloc tests
       # are covered by the sanitizer jobs and would be slow or noisy under valgrind.
       - run: ctest --test-dir build -T memcheck -R '^(m1|m2|m2_strict_scope|m4|cpp_wrapper|thread_exit|share_threads_2)$' --output-on-failure
@@ -48,7 +48,7 @@ jobs:
           ctest --test-dir build -R "cpp" --output-on-failure
       - name: Benchmark builds and all implementations agree
         run: |
-          cmake -S . -B bbuild -DMSTR_BENCH=ON -DCMAKE_C_COMPILER=gcc
+          cmake -S . -B bbuild -DMSTR_BENCH=ON -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++
           cmake --build bbuild --target bench -j
           ./bbuild/bench | head -3
 
@@ -56,7 +56,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: cmake -S . -B build -DCMAKE_C_COMPILER=clang -DMSTR_FUZZ=ON -DMSTR_CHECKED=ON
+      - run: cmake -S . -B build -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DMSTR_FUZZ=ON -DMSTR_CHECKED=ON
       - run: cmake --build build -j
       - run: MSTR_NO_ROOT_WARNING=1 ctest --test-dir build -R fuzz_smoke --output-on-failure
 

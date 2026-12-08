@@ -187,7 +187,21 @@ mstr mstr_from(const char *cstr);
 /* queries (no allocation) */
 
 static inline int mstr_is_empty(mstr s) { return mstr_len(s) == 0; }
-int mstr_eq(mstr a, mstr b);
+int mstr_eq_(mstr a, mstr b);
+static inline int mstr_eq(mstr a, mstr b)
+{
+    if (mstr_state(&a) == MSTR_SSO && mstr_state(&b) == MSTR_SSO) {
+        uint64_t a0, a1, a2, b0, b1, b2;
+        memcpy(&a0, a.b, sizeof a0);
+        memcpy(&a1, a.b + 8, sizeof a1);
+        memcpy(&a2, a.b + 16, sizeof a2);
+        memcpy(&b0, b.b, sizeof b0);
+        memcpy(&b1, b.b + 8, sizeof b1);
+        memcpy(&b2, b.b + 16, sizeof b2);
+        return ((a0 ^ b0) | (a1 ^ b1) | (a2 ^ b2)) == 0;
+    }
+    return mstr_eq_(a, b);
+}
 int mstr_cmp(mstr a, mstr b); /* -1, 0, 1: bytewise then length */
 size_t mstr_find(mstr hay, mstr needle);  /* MSTR_NPOS if absent */
 size_t mstr_rfind(mstr hay, mstr needle); /* MSTR_NPOS if absent */

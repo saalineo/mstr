@@ -72,6 +72,13 @@ static void test_queries(void)
 {
     mstr h = S("the quick brown fox jumps over the lazy dog"); /* 43, STATIC */
     CHECK(mstr_eq(S("abc"), S("abc")) && !mstr_eq(S("abc"), S("abd")) && !mstr_eq(S("abc"), S("ab")));
+    /* SSO equality: empty, equal, unequal, and around the 22-byte SSO boundary */
+    CHECK(mstr_eq(S(""), S("")) && mstr_eq(mstr_empty(), S("")) && mstr_eq(mstr_from_n("", 0), mstr_empty()));
+    CHECK(!mstr_eq(S(""), S("a")) && !mstr_eq(S("a"), S("")));
+    CHECK(mstr_eq(S("0123456789012345678901"), S("0123456789012345678901"))); /* 22B SSO == 22B SSO */
+    CHECK(!mstr_eq(S("0123456789012345678901"), S("0123456789012345678902"))); /* 22B SSO != 22B SSO */
+    CHECK(!mstr_eq(S("0123456789012345678901"), S("01234567890123456789012"))); /* 22B SSO != 23B STATIC */
+    CHECK(mstr_eq(S("01234567890123456789012"), S("01234567890123456789012"))); /* 23B STATIC == 23B STATIC */
     CHECK(mstr_cmp(S("a"), S("b")) == -1 && mstr_cmp(S("b"), S("a")) == 1 && mstr_cmp(S("a"), S("a")) == 0);
     CHECK(mstr_cmp(S("a"), S("ab")) == -1 && mstr_cmp(S(""), S("")) == 0);
     CHECK(mstr_cmp(mstr_from_n("\xff", 1), S("a")) == 1); /* unsigned compare */

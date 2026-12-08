@@ -526,7 +526,7 @@ char mstr_at_(mstr s, size_t i, const char *file, int line)
     return mstr_ptr(&s)[i];
 }
 
-int mstr_eq(mstr a, mstr b)
+int mstr_eq_(mstr a, mstr b)
 {
     size_t n = mstr_len(a);
     if (n != mstr_len(b)) return 0;
