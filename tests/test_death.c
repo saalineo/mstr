@@ -75,6 +75,45 @@ static void d_use_after_scope_view(void)
     mstr_scope { view = mstr_slice(big(60, 'a'), 5, 50); }
     (void)mstr_eq(view, S("x"));
 }
+static void d_use_after_scope_eq_p(void)
+{
+    mstr view = S("");
+    mstr x = S("x");
+    mstr_scope { view = mstr_slice(big(60, 'a'), 5, 50); }
+    (void)mstr_eq_p(&view, &x);
+}
+static void d_use_after_scope_eq_p_self(void)
+{
+    mstr view = S("");
+    mstr_scope { view = mstr_slice(big(60, 'a'), 5, 50); }
+    (void)mstr_eq_p(&view, &view);
+}
+static void d_use_after_scope_cmp_p(void)
+{
+    mstr view = S("");
+    mstr x = S("x");
+    mstr_scope { view = mstr_slice(big(60, 'a'), 5, 50); }
+    (void)mstr_cmp_p(&view, &x);
+}
+static void d_use_after_scope_cmp_p_self(void)
+{
+    mstr view = S("");
+    mstr_scope { view = mstr_slice(big(60, 'a'), 5, 50); }
+    (void)mstr_cmp_p(&view, &view);
+}
+static void d_use_after_scope_find_p(void)
+{
+    mstr view = S("");
+    mstr x = S("a");
+    mstr_scope { view = mstr_slice(big(60, 'a'), 5, 50); }
+    (void)mstr_find_p(&view, &x);
+}
+static void d_null_eq_p_a(void) { mstr x = S("x"); (void)mstr_eq_p(NULL, &x); }
+static void d_null_eq_p_b(void) { mstr x = S("x"); (void)mstr_eq_p(&x, NULL); }
+static void d_null_cmp_p_a(void) { mstr x = S("x"); (void)mstr_cmp_p(NULL, &x); }
+static void d_null_cmp_p_b(void) { mstr x = S("x"); (void)mstr_cmp_p(&x, NULL); }
+static void d_null_find_p_a(void) { mstr x = S("x"); (void)mstr_find_p(NULL, &x); }
+static void d_null_find_p_b(void) { mstr x = S("x"); (void)mstr_find_p(&x, NULL); }
 static void d_same_depth_reused(void)
 { /* a new scope at the same depth must not resurrect the old string */
     mstr old = S("");
@@ -179,6 +218,17 @@ int main(void)
     test_valid_uses();
     expect_death("use after scope end", d_use_after_scope, "used after it ended", "test_death.c:");
     expect_death("view used after scope end", d_use_after_scope_view, "used after it ended", "test_death.c:");
+    expect_death("mstr_eq_p after scope end", d_use_after_scope_eq_p, "used after it ended", "test_death.c:");
+    expect_death("mstr_eq_p self after scope end", d_use_after_scope_eq_p_self, "used after it ended", "test_death.c:");
+    expect_death("mstr_cmp_p after scope end", d_use_after_scope_cmp_p, "used after it ended", "test_death.c:");
+    expect_death("mstr_cmp_p self after scope end", d_use_after_scope_cmp_p_self, "used after it ended", "test_death.c:");
+    expect_death("mstr_find_p after scope end", d_use_after_scope_find_p, "used after it ended", "test_death.c:");
+    expect_death("mstr_eq_p null a", d_null_eq_p_a, "null pointer", NULL);
+    expect_death("mstr_eq_p null b", d_null_eq_p_b, "null pointer", NULL);
+    expect_death("mstr_cmp_p null a", d_null_cmp_p_a, "null pointer", NULL);
+    expect_death("mstr_cmp_p null b", d_null_cmp_p_b, "null pointer", NULL);
+    expect_death("mstr_find_p null a", d_null_find_p_a, "null pointer", NULL);
+    expect_death("mstr_find_p null b", d_null_find_p_b, "null pointer", NULL);
     expect_death("same depth reused", d_same_depth_reused, "used after it ended", "test_death.c:");
     expect_death("use after promote source rewind", d_use_after_promote, "used after it ended", "test_death.c:");
     expect_death("nested inner value used in outer", d_nested_use_after_inner, "used after it ended", "test_death.c:");
