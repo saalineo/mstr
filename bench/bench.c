@@ -253,9 +253,128 @@ static size_t w2_malloc_scan(const char *line)
     return total;
 }
 
+/* W3: by-value vs pointer-based predicates*/
+#define W3_N 64
+static mstr g_w3_sso_a[W3_N], g_w3_sso_b[W3_N];
+static mstr g_w3_long_a[W3_N], g_w3_long_b[W3_N], g_w3_long_mm[W3_N];
+static mstr g_w3_hay[W3_N], g_w3_ndl[W3_N];
+
+static void build_w3(void)
+{
+    char buf[128];
+    size_t i;
+    for (i = 0; i < W3_N; i++) {
+        /* 20-byte SSO pairs: half equal, half differ at last byte */
+        memcpy(buf, "sso-predicate-key-00", 20);
+        buf[18] = (char)('0' + (i / 10));
+        buf[19] = (char)('0' + (i % 10));
+        g_w3_sso_a[i] = mstr_from_n(buf, 20);
+        if (i & 1) buf[19] ^= 1;
+        g_w3_sso_b[i] = mstr_from_n(buf, 20);
+
+        /* 64-byte REGION pairs: equal, differing at byte 63, and length-mismatch */
+        memset(buf, 'a' + (int)(i % 26), 65);
+        buf[0] = (char)('A' + (i % 26));
+        g_w3_long_a[i] = mstr_from_n(buf, 64);
+        if (i & 1) buf[63] ^= 1;
+        g_w3_long_b[i] = mstr_from_n(buf, 64);
+        g_w3_long_mm[i] = mstr_from_n(buf, (i & 1) ? 65 : 64);
+
+        /* 110-byte haystacks and 6-byte needles (present in half, absent in half) */
+        g_w3_hay[i] = mstr_from(W1_IN);
+        g_w3_ndl[i] = (i & 1) ? S("forest") : S("absent");
+    }
+}
+
+static size_t w3_eq_sso_val(long iters)
+{
+    size_t acc = 0;
+    long i;
+    for (i = 0; i < iters; i++) acc += (size_t)mstr_eq(g_w3_sso_a[i & (W3_N - 1)], g_w3_sso_b[i & (W3_N - 1)]);
+    return acc;
+}
+static size_t w3_eq_sso_ptr(long iters)
+{
+    size_t acc = 0;
+    long i;
+    for (i = 0; i < iters; i++) acc += (size_t)mstr_eq_p(&g_w3_sso_a[i & (W3_N - 1)], &g_w3_sso_b[i & (W3_N - 1)]);
+    return acc;
+}
+static size_t w3_eq_long_val(long iters)
+{
+    size_t acc = 0;
+    long i;
+    for (i = 0; i < iters; i++) acc += (size_t)mstr_eq(g_w3_long_a[i & (W3_N - 1)], g_w3_long_b[i & (W3_N - 1)]);
+    return acc;
+}
+static size_t w3_eq_long_ptr(long iters)
+{
+    size_t acc = 0;
+    long i;
+    for (i = 0; i < iters; i++) acc += (size_t)mstr_eq_p(&g_w3_long_a[i & (W3_N - 1)], &g_w3_long_b[i & (W3_N - 1)]);
+    return acc;
+}
+static size_t w3_eq_lenmm_val(long iters)
+{
+    size_t acc = 0;
+    long i;
+    for (i = 0; i < iters; i++) acc += (size_t)mstr_eq(g_w3_long_a[i & (W3_N - 1)], g_w3_long_mm[i & (W3_N - 1)]);
+    return acc;
+}
+static size_t w3_eq_lenmm_ptr(long iters)
+{
+    size_t acc = 0;
+    long i;
+    for (i = 0; i < iters; i++) acc += (size_t)mstr_eq_p(&g_w3_long_a[i & (W3_N - 1)], &g_w3_long_mm[i & (W3_N - 1)]);
+    return acc;
+}
+static size_t w3_cmp_sso_val(long iters)
+{
+    size_t acc = 0;
+    long i;
+    for (i = 0; i < iters; i++) acc += (size_t)(mstr_cmp(g_w3_sso_a[i & (W3_N - 1)], g_w3_sso_b[i & (W3_N - 1)]) == 0);
+    return acc;
+}
+static size_t w3_cmp_sso_ptr(long iters)
+{
+    size_t acc = 0;
+    long i;
+    for (i = 0; i < iters; i++) acc += (size_t)(mstr_cmp_p(&g_w3_sso_a[i & (W3_N - 1)], &g_w3_sso_b[i & (W3_N - 1)]) == 0);
+    return acc;
+}
+static size_t w3_cmp_long_val(long iters)
+{
+    size_t acc = 0;
+    long i;
+    for (i = 0; i < iters; i++) acc += (size_t)(mstr_cmp(g_w3_long_a[i & (W3_N - 1)], g_w3_long_b[i & (W3_N - 1)]) == 0);
+    return acc;
+}
+static size_t w3_cmp_long_ptr(long iters)
+{
+    size_t acc = 0;
+    long i;
+    for (i = 0; i < iters; i++) acc += (size_t)(mstr_cmp_p(&g_w3_long_a[i & (W3_N - 1)], &g_w3_long_b[i & (W3_N - 1)]) == 0);
+    return acc;
+}
+static size_t w3_find_long_val(long iters)
+{
+    size_t acc = 0;
+    long i;
+    for (i = 0; i < iters; i++) acc += mstr_find(g_w3_hay[i & (W3_N - 1)], g_w3_ndl[i & (W3_N - 1)]) & 1u;
+    return acc;
+}
+static size_t w3_find_long_ptr(long iters)
+{
+    size_t acc = 0;
+    long i;
+    for (i = 0; i < iters; i++) acc += mstr_find_p(&g_w3_hay[i & (W3_N - 1)], &g_w3_ndl[i & (W3_N - 1)]) & 1u;
+    return acc;
+}
+
 /* ================= harness ================= */
 typedef size_t (*w1_fn)(const char *, char *, size_t);
 typedef size_t (*w2_fn)(const char *);
+typedef size_t (*w3_fn)(long);
 typedef struct { const char *name; double ns, mallocs, bytes, bumps, bumpbytes, retained; } row;
 
 static row run_w1(const char *name, w1_fn f, int is_mstr, size_t retained)
@@ -309,6 +428,55 @@ static row run_w2(const char *name, w2_fn f, int is_mstr)
     return r;
 }
 
+typedef struct { const char *name; double val_ns, ptr_ns; } w3_row;
+
+static w3_row run_w3(const char *name, w3_fn f_val, w3_fn f_ptr)
+{
+    w3_row r;
+    const long iters = 2000000;
+    double best_val = 1e30, best_ptr = 1e30;
+    int rep;
+    if (f_val(W3_N) != f_ptr(W3_N)) {
+        fprintf(stderr, "W3 mismatch in %s (%zu vs %zu)\n", name, f_val(W3_N), f_ptr(W3_N));
+        exit(1);
+    }
+    g_sink += f_val(20000);
+    g_sink += f_ptr(20000);
+    for (rep = 0; rep < 5; rep++) {
+        double t0 = now_ns(), t1;
+        g_sink += f_val(iters);
+        t1 = now_ns();
+        if ((t1 - t0) / (double)iters < best_val) best_val = (t1 - t0) / (double)iters;
+
+        t0 = now_ns();
+        g_sink += f_ptr(iters);
+        t1 = now_ns();
+        if ((t1 - t0) / (double)iters < best_ptr) best_ptr = (t1 - t0) / (double)iters;
+    }
+    r.name = name;
+    r.val_ns = best_val;
+    r.ptr_ns = best_ptr;
+    return r;
+}
+
+static void print_w3(const w3_row *rows, int n, int md)
+{
+    int i;
+    if (md) {
+        printf("\n### W3: predicates (by-value vs pointer-based, LTO off)\n\n"
+               "| predicate | by-value (ns/op) | pointer (ns/op) | speedup |\n|---|---:|---:|---:|\n");
+        for (i = 0; i < n; i++)
+            printf("| %s | %.2f | %.2f | %.2fx |\n", rows[i].name, rows[i].val_ns, rows[i].ptr_ns,
+                   rows[i].val_ns / rows[i].ptr_ns);
+    } else {
+        printf("\nW3: predicates (by-value vs pointer-based)\n%-26s %12s %12s %10s\n",
+               "predicate", "by-val ns", "ptr ns", "speedup");
+        for (i = 0; i < n; i++)
+            printf("%-26s %12.2f %12.2f %9.2fx\n", rows[i].name, rows[i].val_ns, rows[i].ptr_ns,
+                   rows[i].val_ns / rows[i].ptr_ns);
+    }
+}
+
 static void print_rows(const char *title, const row *rows, int n, int md, int with_retained)
 {
     int i;
@@ -334,6 +502,7 @@ int main(int argc, char **argv)
     char ref[512], got[512];
     size_t rn, gn, i;
     row r1[6], r2[6];
+    w3_row r3[6];
     w1_fn f1[6] = {w1_malloc_steps, w1_malloc_fused, w1_sds, w1_mstr_nested, w1_mstr_pipe, w1_mstr_fused};
     w2_fn f2[6] = {w2_mstr_each, w2_mstr_each_prebuilt, w2_mstr_split, w2_sds, w2_malloc_dup, w2_malloc_scan};
 
@@ -341,6 +510,7 @@ int main(int argc, char **argv)
     mstr_set_allocator(a);
     build_csv();
     g_csv_m = mstr_from(g_csv);
+    build_w3();
 
     /* all implementations must agree before anything is timed */
     rn = w1_malloc_fused(W1_IN, ref, sizeof ref);
@@ -366,5 +536,12 @@ int main(int argc, char **argv)
     r2[5] = run_w2("malloc, pointer scan", f2[5], 0);
     print_rows("W1: trim + upper + replace (110-byte line)", r1, 6, md, 1);
     print_rows("W2: split a 20-field CSV line and sum trimmed lengths", r2, 6, md, 0);
+    r3[0] = run_w3("eq (20B SSO)", w3_eq_sso_val, w3_eq_sso_ptr);
+    r3[1] = run_w3("eq (64B REGION)", w3_eq_long_val, w3_eq_long_ptr);
+    r3[2] = run_w3("eq (64B len mismatch)", w3_eq_lenmm_val, w3_eq_lenmm_ptr);
+    r3[3] = run_w3("cmp (20B SSO)", w3_cmp_sso_val, w3_cmp_sso_ptr);
+    r3[4] = run_w3("cmp (64B REGION)", w3_cmp_long_val, w3_cmp_long_ptr);
+    r3[5] = run_w3("find (110B hay, 6B ndl)", w3_find_long_val, w3_find_long_ptr);
+    print_w3(r3, 6, md);
     return g_sink == 0;
 }
