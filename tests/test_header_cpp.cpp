@@ -13,10 +13,14 @@ int main()
 {
     mstr s = S("  padded string that is longer than twenty-two bytes  ");
     mstr t = mstr_trim(s);
+    mstr nd = S("string");
+    mstr sl = mstr_slice(t, 0, 6);
+    mstr ex = S("padded");
     CHECK(mstr_len(t) == 50);
     CHECK(mstr_state(&t) == MSTR_VIEW);
-    CHECK(mstr_eq(mstr_slice(t, 0, 6), S("padded")));
-    CHECK(mstr_find(t, S("string")) == 7);
+    CHECK(mstr_eq(sl, ex) && mstr_eq_p(&sl, &ex));
+    CHECK(mstr_cmp_p(&sl, &ex) == 0);
+    CHECK(mstr_find(t, nd) == 7 && mstr_find_p(&t, &nd) == 7);
     CHECK(mstr_at(t, 0) == 'p');
     CHECK(mstr_is_empty(mstr_empty()));
 

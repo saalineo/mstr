@@ -57,13 +57,18 @@ static void test_layout(void)
 static void test_embedded_nul(void)
 {
     mstr a = S("ab\0cd");
+    mstr b = mstr_from_n("ab\0cd", 5);
+    mstr ab = S("ab");
+    mstr cd = S("cd");
+    mstr nc = mstr_from_n("\0c", 2);
     CHECK(mstr_len(a) == 5);
     CHECK(mstr_ptr(&a)[2] == '\0' && mstr_ptr(&a)[3] == 'c');
-    CHECK(mstr_eq(a, mstr_from_n("ab\0cd", 5)));
-    CHECK(!mstr_eq(a, S("ab")));
-    CHECK(mstr_cmp(a, S("ab")) > 0);
-    CHECK(mstr_find(a, S("cd")) == 3);
-    CHECK(mstr_find(a, mstr_from_n("\0c", 2)) == 2);
+    CHECK(mstr_eq(a, b));
+    CHECK(mstr_eq_p(&a, &b) && !mstr_eq_p(&a, &ab));
+    CHECK(!mstr_eq(a, ab));
+    CHECK(mstr_cmp(a, ab) > 0 && mstr_cmp_p(&a, &ab) > 0);
+    CHECK(mstr_find(a, cd) == 3 && mstr_find_p(&a, &cd) == 3);
+    CHECK(mstr_find(a, nc) == 2 && mstr_find_p(&a, &nc) == 2);
     mstr sl = mstr_slice(a, 1, 4);
     CHECK(mstr_len(sl) == 3 && mstr_ptr(&sl)[1] == '\0');
 }
@@ -96,6 +101,33 @@ static void test_queries(void)
     CHECK(mstr_starts_with(S("a"), S("")) && mstr_ends_with(S("a"), S("")));
     CHECK(!mstr_starts_with(S("a"), S("ab")) && !mstr_ends_with(S("a"), S("ba")));
     CHECK(mstr_at(S("xyz"), 1) == 'y');
+
+    /* pointer-based predicate APIs across SSO, STATIC, REGION, and VIEW */
+    {
+        mstr e0 = mstr_empty(), e1 = S(""), s1 = S("abc"), s2 = S("abd"), s3 = S("ab");
+        mstr s22a = S("0123456789012345678901"), s22b = S("0123456789012345678902");
+        mstr s23a = S("01234567890123456789012"), s23b = region_of("01234567890123456789012", 23);
+        mstr h_reg = mstr_from_n(mstr_ptr(&h), mstr_len(h));
+        mstr h_view = mstr_slice(h_reg, 4, 43);
+        mstr nd_the = S("the"), nd_dog = S("dog"), nd_cat = S("cat"), nd_long = S("quick brown fox jumps over the lazy");
+        mstr a = S("a"), b = S("b"), ff = mstr_from_n("\xff", 1), aaab = S("aaab"), aab = S("aab");
+
+        CHECK(mstr_eq_p(&e0, &e1) && mstr_eq_p(&s1, &s1) && !mstr_eq_p(&s1, &s2) && !mstr_eq_p(&s1, &s3));
+        CHECK(mstr_eq_p(&s22a, &s22a) && !mstr_eq_p(&s22a, &s22b) && !mstr_eq_p(&s22a, &s23a));
+        CHECK(mstr_eq_p(&s23a, &s23b) && mstr_eq_p(&h, &h_reg) && mstr_eq_p(&h_reg, &h_reg));
+        CHECK(!mstr_eq_p(&h_reg, &h_view));
+
+        CHECK(mstr_cmp_p(&a, &b) == -1 && mstr_cmp_p(&b, &a) == 1 && mstr_cmp_p(&a, &a) == 0);
+        CHECK(mstr_cmp_p(&a, &s3) == -1 && mstr_cmp_p(&e0, &e1) == 0 && mstr_cmp_p(&ff, &a) == 1);
+        CHECK(mstr_cmp_p(&s22a, &s23a) == -1 && mstr_cmp_p(&s23a, &s23b) == 0 && mstr_cmp_p(&h, &h_reg) == 0);
+        CHECK(mstr_cmp_p(&h_reg, &h_reg) == 0 && mstr_cmp_p(&h_view, &h_reg) < 0);
+
+        CHECK(mstr_find_p(&h, &nd_the) == 0 && mstr_find_p(&h_reg, &nd_dog) == 40);
+        CHECK(mstr_find_p(&h_reg, &nd_cat) == MSTR_NPOS && mstr_find_p(&h_reg, &e0) == 0);
+        CHECK(mstr_find_p(&s3, &s1) == MSTR_NPOS && mstr_find_p(&aaab, &aab) == 1);
+        CHECK(mstr_find_p(&h_reg, &nd_long) == 4 && mstr_find_p(&h_reg, &h_view) == 4);
+        CHECK(mstr_find_p(&h_reg, &h_reg) == 0);
+    }
 }
 
 static void test_slice(void)
@@ -201,7 +233,10 @@ static void test_properties(void)
             for (j = 0; j + nl <= n; j++)
                 if (memcmp(buf + j, mstr_ptr(&nd), nl) == 0) { if (ref == MSTR_NPOS) ref = j; last = j; }
             CHECK(mstr_find(s, nd) == ref && mstr_rfind(s, nd) == last);
+            CHECK(mstr_find_p(&s, &nd) == ref);
         }
+        CHECK(mstr_eq_p(&s, &r[1]) == mstr_eq(s, r[1]));
+        CHECK(mstr_cmp_p(&s, &r[0]) == mstr_cmp(s, r[0]));
     }
 }
 
