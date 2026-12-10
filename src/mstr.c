@@ -526,19 +526,41 @@ char mstr_at_(mstr s, size_t i, const char *file, int line)
     return mstr_ptr(&s)[i];
 }
 
+int mstr_eq_p_(const mstr *a, const mstr *b)
+{
+#ifdef MSTR_CHECKED
+    if (!a || !b) mstr_fail_(0, 0, "mstr_eq_p: null pointer");
+#endif
+    if (a == b) { (void)mstr_len_p_(a); return 1; }
+    {
+        size_t n = mstr_len_p_(a);
+        if (n != mstr_len_p_(b)) return 0;
+        return n == 0 || memcmp(mstr_ptr(a), mstr_ptr(b), n) == 0;
+    }
+}
+
 int mstr_eq_(mstr a, mstr b)
 {
-    size_t n = mstr_len(a);
-    if (n != mstr_len(b)) return 0;
-    return n == 0 || memcmp(mstr_ptr(&a), mstr_ptr(&b), n) == 0;
+    return mstr_eq_p_(&a, &b);
+}
+
+int mstr_cmp_p(const mstr *a, const mstr *b)
+{
+#ifdef MSTR_CHECKED
+    if (!a || !b) mstr_fail_(0, 0, "mstr_cmp_p: null pointer");
+#endif
+    if (a == b) { (void)mstr_len_p_(a); return 0; }
+    {
+        size_t la = mstr_len_p_(a), lb = mstr_len_p_(b), m = la < lb ? la : lb;
+        int c = m ? memcmp(mstr_ptr(a), mstr_ptr(b), m) : 0;
+        if (c) return c < 0 ? -1 : 1;
+        return la < lb ? -1 : (la > lb ? 1 : 0);
+    }
 }
 
 int mstr_cmp(mstr a, mstr b)
 {
-    size_t la = mstr_len(a), lb = mstr_len(b), m = la < lb ? la : lb;
-    int c = m ? memcmp(mstr_ptr(&a), mstr_ptr(&b), m) : 0;
-    if (c) return c < 0 ? -1 : 1;
-    return la < lb ? -1 : (la > lb ? 1 : 0);
+    return mstr_cmp_p(&a, &b);
 }
 
 static size_t raw_find(const char *h, size_t hl, const char *n, size_t nl)
@@ -556,9 +578,17 @@ static size_t raw_find(const char *h, size_t hl, const char *n, size_t nl)
     return MSTR_NPOS;
 }
 
+size_t mstr_find_p(const mstr *hay, const mstr *needle)
+{
+#ifdef MSTR_CHECKED
+    if (!hay || !needle) mstr_fail_(0, 0, "mstr_find_p: null pointer");
+#endif
+    return raw_find(mstr_ptr(hay), mstr_len_p_(hay), mstr_ptr(needle), mstr_len_p_(needle));
+}
+
 size_t mstr_find(mstr hay, mstr needle)
 {
-    return raw_find(mstr_ptr(&hay), mstr_len(hay), mstr_ptr(&needle), mstr_len(needle));
+    return mstr_find_p(&hay, &needle);
 }
 
 size_t mstr_rfind(mstr hay, mstr needle)
@@ -572,7 +602,7 @@ size_t mstr_rfind(mstr hay, mstr needle)
     return MSTR_NPOS;
 }
 
-int mstr_contains(mstr hay, mstr needle) { return mstr_find(hay, needle) != MSTR_NPOS; }
+int mstr_contains(mstr hay, mstr needle) { return mstr_find_p(&hay, &needle) != MSTR_NPOS; }
 
 int mstr_starts_with(mstr s, mstr p)
 {

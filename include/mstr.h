@@ -99,14 +99,16 @@ void mstr_check_(const mstr *s);
 static inline unsigned mstr_state(const mstr *s) { return (unsigned)(s->b[MSTR_TAG_] & 3u); }
 static inline size_t mstr_sso_len_(const mstr *s) { return (size_t)((s->b[MSTR_TAG_] >> 2) & 31u); }
 
-static inline size_t mstr_len(mstr s)
+static inline size_t mstr_len_p_(const mstr *s)
 {
     size_t n;
-    if (mstr_state(&s) == MSTR_SSO) return mstr_sso_len_(&s);
-    MSTR_VALIDATE_(&s);
-    memcpy(&n, s.b + 8, sizeof n);
+    if (mstr_state(s) == MSTR_SSO) return mstr_sso_len_(s);
+    MSTR_VALIDATE_(s);
+    memcpy(&n, s->b + 8, sizeof n);
     return n;
 }
+
+static inline size_t mstr_len(mstr s) { return mstr_len_p_(&s); }
 
 /* Pointer to the bytes. For SSO this points INTO *s, so *s must outlive it. */
 static inline const char *mstr_ptr(const mstr *s)
@@ -187,23 +189,47 @@ mstr mstr_from(const char *cstr);
 /* queries (no allocation) */
 
 static inline int mstr_is_empty(mstr s) { return mstr_len(s) == 0; }
+static inline int mstr_eq_sso_(const mstr *a, const mstr *b)
+{
+    uint64_t a0, a1, a2, b0, b1, b2;
+    memcpy(&a0, a->b, sizeof a0);
+    memcpy(&a1, a->b + 8, sizeof a1);
+    memcpy(&a2, a->b + 16, sizeof a2);
+    memcpy(&b0, b->b, sizeof b0);
+    memcpy(&b1, b->b + 8, sizeof b1);
+    memcpy(&b2, b->b + 16, sizeof b2);
+    return ((a0 ^ b0) | (a1 ^ b1) | (a2 ^ b2)) == 0;
+}
 int mstr_eq_(mstr a, mstr b);
+int mstr_eq_p_(const mstr *a, const mstr *b);
 static inline int mstr_eq(mstr a, mstr b)
 {
-    if (mstr_state(&a) == MSTR_SSO && mstr_state(&b) == MSTR_SSO) {
-        uint64_t a0, a1, a2, b0, b1, b2;
-        memcpy(&a0, a.b, sizeof a0);
-        memcpy(&a1, a.b + 8, sizeof a1);
-        memcpy(&a2, a.b + 16, sizeof a2);
-        memcpy(&b0, b.b, sizeof b0);
-        memcpy(&b1, b.b + 8, sizeof b1);
-        memcpy(&b2, b.b + 16, sizeof b2);
-        return ((a0 ^ b0) | (a1 ^ b1) | (a2 ^ b2)) == 0;
-    }
+    if (mstr_state(&a) == MSTR_SSO && mstr_state(&b) == MSTR_SSO)
+        return mstr_eq_sso_(&a, &b);
     return mstr_eq_(a, b);
 }
+
+/* Pointer-based predicates (non-allocating; avoid 24-byte by-value ABI copies).
+ * Ownership and lifetime: all `const mstr *` arguments are strictly borrowed
+ * for the duration of the call (not retained, mutated, or freed) and nothing
+ * is returned by pointer. Callers must pass non-NULL pointers to live `mstr`
+ * objects (SSO bytes live inside `*s`) whose backing scope, `mstr_box`, or
+ * retained `mstr_shared` remains valid on this thread throughout the call.
+ * Passing NULL is undefined in release builds (matching `mstr_ptr` and
+ * `mstr_cstr_p`) and aborts via `mstr_fail_` in `MSTR_CHECKED` builds. */
+static inline int mstr_eq_p(const mstr *a, const mstr *b)
+{
+#ifdef MSTR_CHECKED
+    if (!a || !b) mstr_fail_(0, 0, "mstr_eq_p: null pointer");
+#endif
+    if (mstr_state(a) == MSTR_SSO && mstr_state(b) == MSTR_SSO)
+        return mstr_eq_sso_(a, b);
+    return mstr_eq_p_(a, b);
+}
 int mstr_cmp(mstr a, mstr b); /* -1, 0, 1: bytewise then length */
+int mstr_cmp_p(const mstr *a, const mstr *b);
 size_t mstr_find(mstr hay, mstr needle);  /* MSTR_NPOS if absent */
+size_t mstr_find_p(const mstr *hay, const mstr *needle);
 size_t mstr_rfind(mstr hay, mstr needle); /* MSTR_NPOS if absent */
 int mstr_contains(mstr hay, mstr needle);
 int mstr_starts_with(mstr s, mstr prefix);
@@ -513,8 +539,8 @@ inline mstr_cstr_ mstr_cstr_make_(mstr v)
 inline size_t mstr::size() const { return mstr_len(*this); }
 inline const char *mstr::data() const { return mstr_ptr(this); }
 inline char mstr::operator[](size_t i) const { return mstr_at_(*this, i, static_cast<const char *>(nullptr), 0); }
-inline bool mstr::operator==(const mstr &o) const { return mstr_eq(*this, o) != 0; }
-inline bool mstr::operator!=(const mstr &o) const { return mstr_eq(*this, o) == 0; }
+inline bool mstr::operator==(const mstr &o) const { return mstr_eq_p(this, &o) != 0; }
+inline bool mstr::operator!=(const mstr &o) const { return mstr_eq_p(this, &o) == 0; }
 #ifdef MSTR_CXX17_
 inline mstr::operator std::string_view() const { return std::string_view(data(), size()); }
 inline mstr::operator std::string() const { return std::string(data(), size()); }
