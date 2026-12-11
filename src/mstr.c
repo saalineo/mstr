@@ -10,6 +10,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#if !defined(MSTR_NO_SIMD)
+#if defined(__AVX2__)
+#include <immintrin.h>
+#elif defined(__SSE2__) || (defined(_MSC_VER) && defined(_M_X64))
+#include <emmintrin.h>
+#elif (defined(__aarch64__) || defined(_M_ARM64)) && \
+    (!defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+#include <arm_neon.h>
+#endif
+#endif
+
 #if defined(__unix__) || defined(__APPLE__)
 #include <pthread.h>
 #define MSTR_HAVE_PTHREAD 1
@@ -888,6 +899,85 @@ mstr mstr_fmt(const char *fmt, ...)
 
 typedef char iter_size_fits_[(sizeof(size_t) <= 8) ? 1 : -1];
 
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(MSTR_NO_GNU_EXT)
+static inline unsigned iter_ctz64_(uint64_t m) { return (unsigned)__builtin_ctzll(m); }
+#elif defined(_MSC_VER) && defined(_M_X64)
+#include <intrin.h>
+static inline unsigned iter_ctz64_(uint64_t m)
+{
+    unsigned long idx = 0;
+    _BitScanForward64(&idx, m);
+    return (unsigned)idx;
+}
+#else
+static inline unsigned iter_ctz64_(uint64_t m)
+{
+    static const unsigned debruijn[64] = {
+        0,  1,  48, 2,  57, 49, 28, 3,  61, 58, 50, 42, 38, 29, 17, 4,
+        62, 55, 59, 36, 53, 51, 43, 22, 45, 39, 33, 30, 24, 18, 12, 5,
+        63, 47, 56, 27, 60, 41, 37, 16, 54, 35, 52, 21, 44, 32, 23, 11,
+        46, 26, 40, 15, 34, 20, 31, 10, 25, 14, 19, 9,  13, 8,  7,  6
+    };
+    return debruijn[((m & ((uint64_t)0 - m)) * 0x03f79d71b4cb0a89ull) >> 58];
+}
+#endif
+
+#if !defined(MSTR_NO_SIMD) && defined(__AVX2__)
+static inline uint64_t iter_mask64_(const char *p, unsigned char ch)
+{
+    __m256i vch = _mm256_set1_epi8((char)ch);
+    __m256i c0 = _mm256_loadu_si256((const __m256i *)(const void *)p);
+    __m256i c1 = _mm256_loadu_si256((const __m256i *)(const void *)(p + 32));
+    uint32_t m0 = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(c0, vch));
+    uint32_t m1 = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(c1, vch));
+    return (uint64_t)m0 | ((uint64_t)m1 << 32);
+}
+#elif !defined(MSTR_NO_SIMD) && (defined(__SSE2__) || (defined(_MSC_VER) && defined(_M_X64)))
+static inline uint64_t iter_mask64_(const char *p, unsigned char ch)
+{
+    __m128i vch = _mm_set1_epi8((char)ch);
+    __m128i c0 = _mm_loadu_si128((const __m128i *)(const void *)p);
+    __m128i c1 = _mm_loadu_si128((const __m128i *)(const void *)(p + 16));
+    __m128i c2 = _mm_loadu_si128((const __m128i *)(const void *)(p + 32));
+    __m128i c3 = _mm_loadu_si128((const __m128i *)(const void *)(p + 48));
+    uint64_t m0 = (uint64_t)(unsigned)_mm_movemask_epi8(_mm_cmpeq_epi8(c0, vch));
+    uint64_t m1 = (uint64_t)(unsigned)_mm_movemask_epi8(_mm_cmpeq_epi8(c1, vch));
+    uint64_t m2 = (uint64_t)(unsigned)_mm_movemask_epi8(_mm_cmpeq_epi8(c2, vch));
+    uint64_t m3 = (uint64_t)(unsigned)_mm_movemask_epi8(_mm_cmpeq_epi8(c3, vch));
+    return m0 | (m1 << 16) | (m2 << 32) | (m3 << 48);
+}
+#elif !defined(MSTR_NO_SIMD) && (defined(__aarch64__) || defined(_M_ARM64)) && \
+    (!defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+static inline uint64_t iter_mask64_(const char *p, unsigned char ch)
+{
+    static const uint8_t bit_mask_data[16] = {
+        0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80,
+        0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80
+    };
+    uint8x16_t vch = vdupq_n_u8(ch);
+    uint8x16_t bmask = vld1q_u8(bit_mask_data);
+    uint8x16_t e0 = vceqq_u8(vld1q_u8((const uint8_t *)p), vch);
+    uint8x16_t e1 = vceqq_u8(vld1q_u8((const uint8_t *)(p + 16)), vch);
+    uint8x16_t e2 = vceqq_u8(vld1q_u8((const uint8_t *)(p + 32)), vch);
+    uint8x16_t e3 = vceqq_u8(vld1q_u8((const uint8_t *)(p + 48)), vch);
+    uint8x16_t s0 = vpaddq_u8(vandq_u8(e0, bmask), vandq_u8(e1, bmask));
+    uint8x16_t s1 = vpaddq_u8(vandq_u8(e2, bmask), vandq_u8(e3, bmask));
+    uint8x16_t s2 = vpaddq_u8(s0, s1);
+    uint8x16_t s3 = vpaddq_u8(s2, s2);
+    return vgetq_lane_u64(vreinterpretq_u64_u8(s3), 0);
+}
+#else
+static inline uint64_t iter_mask64_(const char *p, unsigned char ch)
+{
+    uint64_t mask = 0;
+    unsigned i;
+    for (i = 0; i < 64u; i++) {
+        if ((unsigned char)p[i] == ch) mask |= (uint64_t)1u << i;
+    }
+    return mask;
+}
+#endif
+
 static inline size_t iter_raw_len_(const mstr *s)
 {
     size_t n;
@@ -920,12 +1010,26 @@ static inline void iter_set_tok_(mstr *tok, const mstr *src, const char *p, size
     tok->b[MSTR_TAG_] = MSTR_VIEW;
 }
 
+static inline void iter_emit_match_(mstr *tok, mstr *it, const char *p, size_t pos,
+                                    size_t match_pos, uint64_t rem_mask, unsigned char block_off)
+{
+    size_t tok_len = match_pos - pos;
+    size_t next_pos = match_pos + 1u;
+    if (it[2].b[1] && tok_len > 0 && p[pos + tok_len - 1u] == '\r') tok_len--;
+    it[2].b[5] = block_off;
+    memcpy(it[2].b + 16, &rem_mask, sizeof rem_mask);
+    memcpy(it[2].b + 8, &next_pos, sizeof next_pos);
+    iter_set_tok_(tok, &it[0], p, pos, tok_len);
+}
+
 static void iter_init_(mstr *it)
 {
     /* Validate input & delimiter once on entry, and cache metadata in it[2]. */
-    size_t n = mstr_len_p_(&it[0]);
-    memcpy(it[2].b + 16, &n, sizeof n);
-    if (!it[2].b[1]) {
+    (void)mstr_len_p_(&it[0]);
+    if (it[2].b[1]) {
+        it[2].b[3] = 1;
+        it[2].b[4] = (unsigned char)'\n';
+    } else {
         size_t dl = mstr_len_p_(&it[1]);
         if (dl == 0) {
             it[2].b[3] = 0;
@@ -940,66 +1044,70 @@ static void iter_init_(mstr *it)
 }
 
 /* it[0] = source string (immutable), it[1] = delimiter (immutable)
- * it[2] = cursor & cached metadata:
+ * it[2] = cursor & 64-byte SIMD block mask state:
  *   b[0]      = done
  *   b[1]      = lines mode
  *   b[2]      = initialized (entry validation + metadata cached)
- *   b[3]      = delim kind (0: empty, 1: 1-byte, 2: multi-byte)
+ *   b[3]      = delim kind (0: empty, 1: 1-byte / lines, 2: multi-byte)
  *   b[4]      = single-byte delimiter (when b[3] == 1)
+ *   b[5]      = pos - block_base (1..64 while mask != 0)
  *   b[8..15]  = size_t pos (forward byte cursor)
- *   b[16..23] = size_t n (cached length of it[0]) */
+ *   b[16..23] = uint64_t mask (unconsumed matches in current 64B block) */
 int mstr_iter_next_(mstr *tok, mstr *it)
 {
-    size_t pos, n, rem, i, tok_len, next_pos;
+    size_t pos, n;
+    uint64_t mask;
     const char *p;
     if (it[2].b[0]) return 0;
     if (!it[2].b[2]) iter_init_(it);
     memcpy(&pos, it[2].b + 8, sizeof pos);
-    memcpy(&n, it[2].b + 16, sizeof n);
+    memcpy(&mask, it[2].b + 16, sizeof mask);
     p = iter_raw_ptr_(&it[0]);
-    rem = n - pos;
-    if (it[2].b[1]) { /* lines */
-        const char *nl;
-        if (rem == 0) { it[2].b[0] = 1; return 0; }
-        nl = (const char *)memchr(p + pos, '\n', rem);
-        if (!nl) {
-            tok_len = rem;
-            it[2].b[0] = 1;
-            next_pos = n;
-        } else {
-            i = (size_t)(nl - (p + pos));
-            tok_len = (i > 0 && p[pos + i - 1u] == '\r') ? i - 1u : i;
-            next_pos = pos + i + 1u;
-        }
-    } else if (rem == 0) {
-        *tok = mstr_empty();
-        it[2].b[0] = 1;
+    if (mask != 0) {
+        size_t block_base = pos - it[2].b[5];
+        unsigned tz = iter_ctz64_(mask);
+        mask &= mask - 1u;
+        iter_emit_match_(tok, it, p, pos, block_base + tz, mask, (unsigned char)(tz + 1u));
         return 1;
-    } else {
-        unsigned char dkind = it[2].b[3];
-        size_t dl;
-        if (dkind == 1) { /* common single-byte delimiter: one memchr, no memcmp */
-            const char *hit = (const char *)memchr(p + pos, (int)it[2].b[4], rem);
-            i = hit ? (size_t)(hit - (p + pos)) : MSTR_NPOS;
-            dl = 1u;
-        } else if (dkind == 0) {
-            i = MSTR_NPOS;
-            dl = 0;
-        } else {
-            dl = iter_raw_len_(&it[1]);
-            i = raw_find(p + pos, rem, iter_raw_ptr_(&it[1]), dl);
+    }
+    n = iter_raw_len_(&it[0]);
+    if (pos >= n) {
+        it[2].b[0] = 1;
+        if (it[2].b[1]) return 0;
+        *tok = mstr_empty();
+        return 1;
+    }
+    if (it[2].b[3] == 1) {
+        unsigned char ch = it[2].b[4];
+        size_t scan = pos;
+        while (n - scan >= 64u) {
+            uint64_t m = iter_mask64_(p + scan, ch);
+            if (m != 0) {
+                unsigned tz = iter_ctz64_(m);
+                m &= m - 1u;
+                iter_emit_match_(tok, it, p, pos, scan + tz, m, (unsigned char)(tz + 1u));
+                return 1;
+            }
+            scan += 64u;
         }
-        if (i == MSTR_NPOS) {
-            tok_len = rem;
-            it[2].b[0] = 1;
-            next_pos = n;
-        } else {
-            tok_len = i;
-            next_pos = pos + i + dl;
+        for (; scan < n; scan++) {
+            if ((unsigned char)p[scan] == ch) {
+                iter_emit_match_(tok, it, p, pos, scan, 0u, 0u);
+                return 1;
+            }
+        }
+    } else if (it[2].b[3] == 2) {
+        size_t dl = iter_raw_len_(&it[1]);
+        size_t i = raw_find(p + pos, n - pos, iter_raw_ptr_(&it[1]), dl);
+        if (i != MSTR_NPOS) {
+            size_t next_pos = pos + i + dl;
+            iter_set_tok_(tok, &it[0], p, pos, i);
+            memcpy(it[2].b + 8, &next_pos, sizeof next_pos);
+            return 1;
         }
     }
-    iter_set_tok_(tok, &it[0], p, pos, tok_len);
-    memcpy(it[2].b + 8, &next_pos, sizeof next_pos);
+    it[2].b[0] = 1;
+    iter_set_tok_(tok, &it[0], p, pos, n - pos);
     return 1;
 }
 
