@@ -261,23 +261,23 @@ Measured on an i5-11400H, gcc 16 `-O2` (`-DMSTR_LTO=OFF`), against vendored SDS 
 | trim + upper + replace on a 110-byte line | malloc calls/op | ns/op |
 |---|---:|---:|
 | hand-written C, fused loop | 1 | 20 |
-| hand-written C, step by step | 3 | 50 |
-| **mstr, fused transform** | **0** | 107 |
-| **mstr, nested calls** | **0** | 179 |
-| SDS (in place) | 1 | 187 |
-| **mstr, `MSTR_PIPE`** | **0** | 210 |
+| hand-written C, step by step | 3 | 51 |
+| **mstr, fused transform** | **0** | 114 |
+| **mstr, nested calls** | **0** | 187 |
+| SDS (in place) | 1 | 192 |
+| **mstr, `MSTR_PIPE`** | **0** | 220 |
 
 | split a 20-field CSV line, sum trimmed lengths | malloc calls/op | ns/op |
 |---|---:|---:|
-| hand-written C, pointer scan | 0 | 97 |
-| **mstr, `mstr_each` (lazy)** | **0** | 480 |
-| hand-written C, `strdup` each field | 21 | 513 |
-| **mstr, `mstr_split` (array)** | **0** | 572 |
-| SDS `sdssplitlen` | 24 | 1070 |
+| hand-written C, pointer scan | 0 | 94 |
+| **mstr, `mstr_each` (lazy)** | **0** | 466 |
+| hand-written C, `strdup` each field | 21 | 509 |
+| **mstr, `mstr_split` (array)** | **0** | 531 |
+| SDS `sdssplitlen` | 24 | 1083 |
 
 **What this says:** mstr removes every `malloc`/`free` from these tasks (the arena is reclaimed by the scope).
 It is **not faster than careful pointer-scanning C**, which wins by ~5–9x on these micro-tasks, though
-cursor-based `mstr_each` now beats the 21-`malloc` `strdup` version and both `mstr_each` and `mstr_split`
+SIMD-block cursor `mstr_each` now beats the 21-`malloc` `strdup` version and both `mstr_each` and `mstr_split`
 beat SDS. The remaining cost is the by-value 24-byte representation and, without LTO, non-inlined library
 calls. You buy memory safety and simplicity, not raw C speed. `MSTR_PIPE` halves the bytes still held after
 a chain (112 vs 224 here) but does **not** reduce the number of arena allocations, and adds move overhead.
