@@ -122,8 +122,47 @@ static void test_iter(void)
         mstr_each(t, S(""), S(",")) { n++; CHECK(mstr_is_empty(t)); }
         CHECK(n == 1);
         n = 0;
-        mstr_each(t2, S(",a,"), S(",")) n++;
-        CHECK(n == 3);
+        mstr_each(t0, S(""), S("")) { n++; CHECK(mstr_is_empty(t0)); }
+        CHECK(n == 1);
+        n = 0;
+        mstr_each(t1, S(""), S("::")) { n++; CHECK(mstr_is_empty(t1)); }
+        CHECK(n == 1);
+        {
+            mstr lead_trail[3] = {S(""), S("a"), S("")};
+            n = 0;
+            mstr_each(t2, S(",a,"), S(",")) { CHECK(n < 3 && mstr_eq(t2, lead_trail[n])); n++; }
+            CHECK(n == 3);
+        }
+        {
+            mstr only_delims[4] = {S(""), S(""), S(""), S("")};
+            n = 0;
+            mstr_each(td, S(",,,"), S(",")) { CHECK(n < 4 && mstr_eq(td, only_delims[n])); n++; }
+            CHECK(n == 4);
+            n = 0;
+            mstr_each(td2, S("::::"), S("::")) { CHECK(n < 3 && mstr_is_empty(td2)); n++; }
+            CHECK(n == 3);
+        }
+        {
+            mstr consec[4] = {S("a"), S(""), S(""), S("b")};
+            n = 0;
+            mstr_each(tc, S("a,,,b"), S(",")) { CHECK(n < 4 && mstr_eq(tc, consec[n])); n++; }
+            CHECK(n == 4);
+            n = 0;
+            mstr_each(tc2, S("a<><>b"), S("<>")) { CHECK(n < 3 && mstr_eq(tc2, n == 1 ? S("") : (n == 0 ? S("a") : S("b")))); n++; }
+            CHECK(n == 3);
+        }
+        /* exact 22-byte SSO input and shorter-than-22-byte SSO input */
+        {
+            mstr s22 = mstr_from("0123456789,01234567890");
+            mstr e22[2] = {S("0123456789"), S("01234567890")};
+            CHECK(mstr_len(s22) == 22 && mstr_state(&s22) == MSTR_SSO);
+            n = 0;
+            mstr_each(tok22, s22, S(",")) {
+                CHECK(n < 2 && mstr_state(&tok22) == MSTR_SSO && mstr_eq(tok22, e22[n]));
+                n++;
+            }
+            CHECK(n == 2);
+        }
         n = 0;
         mstr_each(t3, S("abc"), S("")) { n++; CHECK(mstr_eq(t3, S("abc"))); }
         CHECK(n == 1);
@@ -138,7 +177,7 @@ static void test_iter(void)
         mstr_each(row, S("a b;c d e;f"), S(";")) { mstr_each(cell, row, S(" ")) { (void)cell; n++; } }
         CHECK(n == 6);
 
-        /* long tokens are zero-copy VIEWs into the source */
+        /* long (> 22 bytes) inputs: REGION/VIEW, leading/trailing/consecutive delims, SSO vs VIEW tokens */
         mstr src = S("0123456789012345678901234,abcdefghijklmnopqrstuvwxyz");
         n = 0;
         mstr_each(lt, src, S(",")) {
@@ -147,6 +186,41 @@ static void test_iter(void)
             n++;
         }
         CHECK(n == 2);
+        {
+            mstr reg = mstr_from(",short,,0123456789012345678901,01234567890123456789012,");
+            mstr exp[6] = {
+                S(""), S("short"), S(""),
+                S("0123456789012345678901"),
+                S("01234567890123456789012"),
+                S("")
+            };
+            n = 0;
+            mstr_each(rt, reg, S(",")) {
+                CHECK(n < 6 && mstr_eq(rt, exp[n]));
+                if (n == 4) {
+                    CHECK(mstr_len(rt) == 23 && mstr_state(&rt) == MSTR_VIEW);
+                    CHECK(mstr_ptr(&rt) == mstr_ptr(&reg) + 31);
+                } else {
+                    CHECK(mstr_state(&rt) == MSTR_SSO);
+                }
+                n++;
+            }
+            CHECK(n == 6);
+            mstr nodelim = mstr_from("abcdefghijklmnopqrstuvwxyz012345");
+            n = 0;
+            mstr_each(nd, nodelim, S(",")) {
+                CHECK(mstr_state(&nd) == MSTR_VIEW && mstr_eq(nd, nodelim));
+                n++;
+            }
+            CHECK(n == 1);
+            mstr empty_d = mstr_from("abcdefghijklmnopqrstuvwxyz012345");
+            n = 0;
+            mstr_each(ed, empty_d, S("")) {
+                CHECK(mstr_state(&ed) == MSTR_VIEW && mstr_eq(ed, empty_d));
+                n++;
+            }
+            CHECK(n == 1);
+        }
 
         n = 0;
         mstr lines[4] = {S("l1"), S(""), S("l3"), S("last")};
@@ -161,6 +235,36 @@ static void test_iter(void)
         n = 0;
         mstr_lines(ln5, S("\n")) { n++; CHECK(mstr_is_empty(ln5)); }
         CHECK(n == 1);
+        {
+            n = 0;
+            mstr_lines(l_crlf, S("\r\n")) { n++; CHECK(mstr_is_empty(l_crlf)); }
+            CHECK(n == 1);
+            n = 0;
+            mstr_lines(l_cr2, S("\r\n\r\n")) { n++; CHECK(mstr_is_empty(l_cr2)); }
+            CHECK(n == 2);
+            mstr cr_exp[2] = {S("a\r"), S("b")};
+            n = 0;
+            mstr_lines(l_dblcr, S("a\r\r\nb\n")) { CHECK(n < 2 && mstr_eq(l_dblcr, cr_exp[n])); n++; }
+            CHECK(n == 2);
+            n = 0;
+            mstr_lines(l_barecr, S("abc\r")) { CHECK(n == 0 && mstr_eq(l_barecr, S("abc\r"))); n++; }
+            CHECK(n == 1);
+            mstr long_lines = mstr_from("short\r\n0123456789012345678901\n01234567890123456789012\r\n012345678901234567890123\n");
+            mstr ll_exp[4] = {
+                S("short"),
+                S("0123456789012345678901"),
+                S("01234567890123456789012"),
+                S("012345678901234567890123")
+            };
+            n = 0;
+            mstr_lines(ll, long_lines) {
+                CHECK(n < 4 && mstr_eq(ll, ll_exp[n]));
+                if (n < 2) CHECK(mstr_state(&ll) == MSTR_SSO);
+                else CHECK(mstr_state(&ll) == MSTR_VIEW);
+                n++;
+            }
+            CHECK(n == 4);
+        }
 
         size_t cnt = 0;
         mstr *arr = mstr_split(S("x,yy,,zzz"), S(","), &cnt);
