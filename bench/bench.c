@@ -419,9 +419,11 @@ static int w4_old_iter_next(mstr *tok, mstr *it)
     }
 }
 
-static mstr g_w4_sso, g_w4_long, g_w4_multi, g_w4_lines;
+static mstr g_w4_sso, g_w4_long, g_w4_multi, g_w4_lines, g_w4_1k_csv, g_w4_1k_lines;
 static void build_w4(void)
 {
+    char buf[4096];
+    size_t pos = 0, i;
     g_w4_sso = mstr_from("a,bb,ccc,dddd,eeeee");
     g_w4_long = mstr_from(
         "0123456789012345678901234,abcdefghijklmnopqrstuvwxyz,"
@@ -431,6 +433,17 @@ static void build_w4(void)
     g_w4_lines = mstr_from(
         "line1\r\nline2\nline3 is longer than twenty-two bytes\r\n"
         "line4\nline5\r\nline6\nline7\r\nline8\n");
+    for (i = 0; i < 120; i++) {
+        int len = sprintf(buf + pos, "f%zu-%s%s", i, (i & 1) ? "alpha" : "beta-gamma", i + 1 < 120 ? "," : "");
+        pos += (size_t)len;
+    }
+    g_w4_1k_csv = mstr_from_n(buf, pos);
+    pos = 0;
+    for (i = 0; i < 64; i++) {
+        int len = sprintf(buf + pos, "row-%03zu: payload%s", i, (i & 1) ? "\r\n" : "\n");
+        pos += (size_t)len;
+    }
+    g_w4_1k_lines = mstr_from_n(buf, pos);
 }
 
 static size_t w4_each_csv_old(long iters)
@@ -516,6 +529,40 @@ static size_t w4_lines_new(long iters)
     size_t acc = 0;
     long i;
     for (i = 0; i < iters; i++) mstr_lines(ln, g_w4_lines) acc += mstr_len(ln) + 1u;
+    return acc;
+}
+static size_t w4_each_1k_old(long iters)
+{
+    size_t acc = 0;
+    long i;
+    for (i = 0; i < iters; i++) {
+        mstr tok = mstr_empty(), it[3] = {g_w4_1k_csv, S(","), mstr_empty()};
+        while (w4_old_iter_next(&tok, it)) acc += mstr_len(tok) + 1u;
+    }
+    return acc;
+}
+static size_t w4_each_1k_new(long iters)
+{
+    size_t acc = 0;
+    long i;
+    for (i = 0; i < iters; i++) mstr_each(tok, g_w4_1k_csv, S(",")) acc += mstr_len(tok) + 1u;
+    return acc;
+}
+static size_t w4_lines_1k_old(long iters)
+{
+    size_t acc = 0;
+    long i;
+    for (i = 0; i < iters; i++) {
+        mstr tok = mstr_empty(), it[3] = {g_w4_1k_lines, mstr_empty(), mstr_lines_mode_()};
+        while (w4_old_iter_next(&tok, it)) acc += mstr_len(tok) + 1u;
+    }
+    return acc;
+}
+static size_t w4_lines_1k_new(long iters)
+{
+    size_t acc = 0;
+    long i;
+    for (i = 0; i < iters; i++) mstr_lines(ln, g_w4_1k_lines) acc += mstr_len(ln) + 1u;
     return acc;
 }
 
@@ -697,7 +744,7 @@ int main(int argc, char **argv)
     char ref[512], got[512];
     size_t rn, gn, i;
     row r1[6], r2[6];
-    w3_row r3[6], r4[5];
+    w3_row r3[6], r4[7];
     w1_fn f1[6] = {w1_malloc_steps, w1_malloc_fused, w1_sds, w1_mstr_nested, w1_mstr_pipe, w1_mstr_fused};
     w2_fn f2[6] = {w2_mstr_each, w2_mstr_each_prebuilt, w2_mstr_split, w2_sds, w2_malloc_dup, w2_malloc_scan};
 
@@ -744,6 +791,8 @@ int main(int argc, char **argv)
     r4[2] = run_w4("each: long >22B tokens", w4_each_long_old, w4_each_long_new);
     r4[3] = run_w4("each: multi-byte delim", w4_each_multi_old, w4_each_multi_new);
     r4[4] = run_w4("lines: mixed \\n / \\r\\n", w4_lines_old, w4_lines_new);
-    print_w4(r4, 5, md);
+    r4[5] = run_w4("each: ~1.3KB CSV (1B)", w4_each_1k_old, w4_each_1k_new);
+    r4[6] = run_w4("lines: ~1.1KB (\\n/\\r\\n)", w4_lines_1k_old, w4_lines_1k_new);
+    print_w4(r4, 7, md);
     return g_sink == 0;
 }
