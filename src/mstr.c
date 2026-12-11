@@ -886,37 +886,121 @@ mstr mstr_fmt(const char *fmt, ...)
 /* Iteration and split */
 
 
-/* it[0] = remaining text, it[1] = delimiter, it[2].b[0] = done, it[2].b[1] = lines mode */
+typedef char iter_size_fits_[(sizeof(size_t) <= 8) ? 1 : -1];
+
+static inline size_t iter_raw_len_(const mstr *s)
+{
+    size_t n;
+    if (mstr_state(s) == MSTR_SSO) return mstr_sso_len_(s);
+    memcpy(&n, s->b + 8, sizeof n);
+    return n;
+}
+
+static inline const char *iter_raw_ptr_(const mstr *s)
+{
+    const char *p;
+    if (mstr_state(s) == MSTR_SSO) return (const char *)s->b;
+    memcpy(&p, s->b, sizeof p);
+    return p;
+}
+
+static inline void iter_set_tok_(mstr *tok, const mstr *src, const char *p, size_t pos, size_t tok_len)
+{
+    const char *tp = p + pos;
+    if (tok_len <= MSTR_SSO_MAX) {
+        memset(tok->b, 0, sizeof tok->b);
+        mstr_copy_small_(tok->b, tp, tok_len);
+        tok->b[MSTR_TAG_] = (unsigned char)(tok_len << 2);
+        return;
+    }
+    assert(mstr_state(src) != MSTR_SSO);
+    memcpy(tok->b, &tp, sizeof tp);
+    memcpy(tok->b + 8, &tok_len, sizeof tok_len);
+    memcpy(tok->b + 16, src->b + 16, 7);
+    tok->b[MSTR_TAG_] = MSTR_VIEW;
+}
+
+static void iter_init_(mstr *it)
+{
+    /* Validate input & delimiter once on entry, and cache metadata in it[2]. */
+    size_t n = mstr_len_p_(&it[0]);
+    memcpy(it[2].b + 16, &n, sizeof n);
+    if (!it[2].b[1]) {
+        size_t dl = mstr_len_p_(&it[1]);
+        if (dl == 0) {
+            it[2].b[3] = 0;
+        } else if (dl == 1) {
+            it[2].b[3] = 1;
+            it[2].b[4] = (unsigned char)iter_raw_ptr_(&it[1])[0];
+        } else {
+            it[2].b[3] = 2;
+        }
+    }
+    it[2].b[2] = 1;
+}
+
+/* it[0] = source string (immutable), it[1] = delimiter (immutable)
+ * it[2] = cursor & cached metadata:
+ *   b[0]      = done
+ *   b[1]      = lines mode
+ *   b[2]      = initialized (entry validation + metadata cached)
+ *   b[3]      = delim kind (0: empty, 1: 1-byte, 2: multi-byte)
+ *   b[4]      = single-byte delimiter (when b[3] == 1)
+ *   b[8..15]  = size_t pos (forward byte cursor)
+ *   b[16..23] = size_t n (cached length of it[0]) */
 int mstr_iter_next_(mstr *tok, mstr *it)
 {
-    mstr rest = it[0];
-    size_t n = mstr_len(rest), i;
-    const char *p = mstr_ptr(&rest);
+    size_t pos, n, rem, i, tok_len, next_pos;
+    const char *p;
     if (it[2].b[0]) return 0;
+    if (!it[2].b[2]) iter_init_(it);
+    memcpy(&pos, it[2].b + 8, sizeof pos);
+    memcpy(&n, it[2].b + 16, sizeof n);
+    p = iter_raw_ptr_(&it[0]);
+    rem = n - pos;
     if (it[2].b[1]) { /* lines */
         const char *nl;
-        size_t e;
-        if (n == 0) { it[2].b[0] = 1; return 0; }
-        nl = (const char *)memchr(p, '\n', n);
-        if (!nl) { *tok = rest; it[2].b[0] = 1; return 1; }
-        i = (size_t)(nl - p);
-        e = (i > 0 && p[i - 1] == '\r') ? i - 1u : i;
-        *tok = mstr_sub_(&rest, 0, e);
-        it[0] = mstr_sub_(&rest, i + 1u, n - i - 1u);
+        if (rem == 0) { it[2].b[0] = 1; return 0; }
+        nl = (const char *)memchr(p + pos, '\n', rem);
+        if (!nl) {
+            tok_len = rem;
+            it[2].b[0] = 1;
+            next_pos = n;
+        } else {
+            i = (size_t)(nl - (p + pos));
+            tok_len = (i > 0 && p[pos + i - 1u] == '\r') ? i - 1u : i;
+            next_pos = pos + i + 1u;
+        }
+    } else if (rem == 0) {
+        *tok = mstr_empty();
+        it[2].b[0] = 1;
         return 1;
     } else {
-        size_t dl = mstr_len(it[1]);
-        if (dl == 1) { /* the common single-byte delimiter: one memchr, no memcmp */
-            const char *hit = (const char *)memchr(p, (unsigned char)mstr_ptr(&it[1])[0], n);
-            i = hit ? (size_t)(hit - p) : MSTR_NPOS;
+        unsigned char dkind = it[2].b[3];
+        size_t dl;
+        if (dkind == 1) { /* common single-byte delimiter: one memchr, no memcmp */
+            const char *hit = (const char *)memchr(p + pos, (int)it[2].b[4], rem);
+            i = hit ? (size_t)(hit - (p + pos)) : MSTR_NPOS;
+            dl = 1u;
+        } else if (dkind == 0) {
+            i = MSTR_NPOS;
+            dl = 0;
         } else {
-            i = dl ? raw_find(p, n, mstr_ptr(&it[1]), dl) : MSTR_NPOS;
+            dl = iter_raw_len_(&it[1]);
+            i = raw_find(p + pos, rem, iter_raw_ptr_(&it[1]), dl);
         }
-        if (i == MSTR_NPOS) { *tok = rest; it[2].b[0] = 1; return 1; }
-        *tok = mstr_sub_(&rest, 0, i);
-        it[0] = mstr_sub_(&rest, i + dl, n - i - dl);
-        return 1;
+        if (i == MSTR_NPOS) {
+            tok_len = rem;
+            it[2].b[0] = 1;
+            next_pos = n;
+        } else {
+            tok_len = i;
+            next_pos = pos + i + dl;
+        }
     }
+    iter_set_tok_(tok, &it[0], p, pos, tok_len);
+    memcpy(it[2].b + 8, &next_pos, sizeof next_pos);
+    return 1;
 }
 
 mstr *mstr_split(mstr s, mstr delim, size_t *count)
