@@ -371,6 +371,154 @@ static size_t w3_find_long_ptr(long iters)
     return acc;
 }
 
+/* W4: iteration (old re-slicing vs cursor-based) */
+static size_t w4_raw_find(const char *h, size_t hl, const char *n, size_t nl)
+{
+    size_t i;
+    if (nl == 0) return 0;
+    if (nl > hl) return MSTR_NPOS;
+    for (i = 0; i + nl <= hl;) {
+        const char *hit = (const char *)memchr(h + i, (unsigned char)n[0], hl - nl - i + 1);
+        if (!hit) return MSTR_NPOS;
+        i = (size_t)(hit - h);
+        if (memcmp(hit, n, nl) == 0) return i;
+        i++;
+    }
+    return MSTR_NPOS;
+}
+
+static int w4_old_iter_next(mstr *tok, mstr *it)
+{
+    mstr rest = it[0];
+    size_t n = mstr_len(rest), i;
+    const char *p = mstr_ptr(&rest);
+    if (it[2].b[0]) return 0;
+    if (it[2].b[1]) {
+        const char *nl;
+        size_t e;
+        if (n == 0) { it[2].b[0] = 1; return 0; }
+        nl = (const char *)memchr(p, '\n', n);
+        if (!nl) { *tok = rest; it[2].b[0] = 1; return 1; }
+        i = (size_t)(nl - p);
+        e = (i > 0 && p[i - 1] == '\r') ? i - 1u : i;
+        *tok = mstr_sub_(&rest, 0, e);
+        it[0] = mstr_sub_(&rest, i + 1u, n - i - 1u);
+        return 1;
+    } else {
+        size_t dl = mstr_len(it[1]);
+        if (dl == 1) {
+            const char *hit = (const char *)memchr(p, (unsigned char)mstr_ptr(&it[1])[0], n);
+            i = hit ? (size_t)(hit - p) : MSTR_NPOS;
+        } else {
+            i = dl ? w4_raw_find(p, n, mstr_ptr(&it[1]), dl) : MSTR_NPOS;
+        }
+        if (i == MSTR_NPOS) { *tok = rest; it[2].b[0] = 1; return 1; }
+        *tok = mstr_sub_(&rest, 0, i);
+        it[0] = mstr_sub_(&rest, i + dl, n - i - dl);
+        return 1;
+    }
+}
+
+static mstr g_w4_sso, g_w4_long, g_w4_multi, g_w4_lines;
+static void build_w4(void)
+{
+    g_w4_sso = mstr_from("a,bb,ccc,dddd,eeeee");
+    g_w4_long = mstr_from(
+        "0123456789012345678901234,abcdefghijklmnopqrstuvwxyz,"
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ,9876543210987654321098765");
+    g_w4_multi = mstr_from(
+        "alpha::beta::gamma::delta::epsilon::zeta::eta::theta::iota::kappa");
+    g_w4_lines = mstr_from(
+        "line1\r\nline2\nline3 is longer than twenty-two bytes\r\n"
+        "line4\nline5\r\nline6\nline7\r\nline8\n");
+}
+
+static size_t w4_each_csv_old(long iters)
+{
+    size_t acc = 0;
+    long i;
+    for (i = 0; i < iters; i++) {
+        mstr tok = mstr_empty(), it[3] = {g_csv_m, S(","), mstr_empty()};
+        while (w4_old_iter_next(&tok, it)) acc += mstr_len(tok) + 1u;
+    }
+    return acc;
+}
+static size_t w4_each_csv_new(long iters)
+{
+    size_t acc = 0;
+    long i;
+    for (i = 0; i < iters; i++) mstr_each(tok, g_csv_m, S(",")) acc += mstr_len(tok) + 1u;
+    return acc;
+}
+static size_t w4_each_sso_old(long iters)
+{
+    size_t acc = 0;
+    long i;
+    for (i = 0; i < iters; i++) {
+        mstr tok = mstr_empty(), it[3] = {g_w4_sso, S(","), mstr_empty()};
+        while (w4_old_iter_next(&tok, it)) acc += mstr_len(tok) + 1u;
+    }
+    return acc;
+}
+static size_t w4_each_sso_new(long iters)
+{
+    size_t acc = 0;
+    long i;
+    for (i = 0; i < iters; i++) mstr_each(tok, g_w4_sso, S(",")) acc += mstr_len(tok) + 1u;
+    return acc;
+}
+static size_t w4_each_long_old(long iters)
+{
+    size_t acc = 0;
+    long i;
+    for (i = 0; i < iters; i++) {
+        mstr tok = mstr_empty(), it[3] = {g_w4_long, S(","), mstr_empty()};
+        while (w4_old_iter_next(&tok, it)) acc += mstr_len(tok) + 1u;
+    }
+    return acc;
+}
+static size_t w4_each_long_new(long iters)
+{
+    size_t acc = 0;
+    long i;
+    for (i = 0; i < iters; i++) mstr_each(tok, g_w4_long, S(",")) acc += mstr_len(tok) + 1u;
+    return acc;
+}
+static size_t w4_each_multi_old(long iters)
+{
+    size_t acc = 0;
+    long i;
+    for (i = 0; i < iters; i++) {
+        mstr tok = mstr_empty(), it[3] = {g_w4_multi, S("::"), mstr_empty()};
+        while (w4_old_iter_next(&tok, it)) acc += mstr_len(tok) + 1u;
+    }
+    return acc;
+}
+static size_t w4_each_multi_new(long iters)
+{
+    size_t acc = 0;
+    long i;
+    for (i = 0; i < iters; i++) mstr_each(tok, g_w4_multi, S("::")) acc += mstr_len(tok) + 1u;
+    return acc;
+}
+static size_t w4_lines_old(long iters)
+{
+    size_t acc = 0;
+    long i;
+    for (i = 0; i < iters; i++) {
+        mstr tok = mstr_empty(), it[3] = {g_w4_lines, mstr_empty(), mstr_lines_mode_()};
+        while (w4_old_iter_next(&tok, it)) acc += mstr_len(tok) + 1u;
+    }
+    return acc;
+}
+static size_t w4_lines_new(long iters)
+{
+    size_t acc = 0;
+    long i;
+    for (i = 0; i < iters; i++) mstr_lines(ln, g_w4_lines) acc += mstr_len(ln) + 1u;
+    return acc;
+}
+
 /* ================= harness ================= */
 typedef size_t (*w1_fn)(const char *, char *, size_t);
 typedef size_t (*w2_fn)(const char *);
@@ -477,6 +625,53 @@ static void print_w3(const w3_row *rows, int n, int md)
     }
 }
 
+static w3_row run_w4(const char *name, w3_fn f_old, w3_fn f_new)
+{
+    w3_row r;
+    const long iters = 200000;
+    double best_old = 1e30, best_new = 1e30;
+    int rep;
+    if (f_old(4) != f_new(4)) {
+        fprintf(stderr, "W4 mismatch in %s (%zu vs %zu)\n", name, f_old(4), f_new(4));
+        exit(1);
+    }
+    g_sink += f_old(10000);
+    g_sink += f_new(10000);
+    for (rep = 0; rep < 5; rep++) {
+        double t0 = now_ns(), t1;
+        g_sink += f_old(iters);
+        t1 = now_ns();
+        if ((t1 - t0) / (double)iters < best_old) best_old = (t1 - t0) / (double)iters;
+
+        t0 = now_ns();
+        g_sink += f_new(iters);
+        t1 = now_ns();
+        if ((t1 - t0) / (double)iters < best_new) best_new = (t1 - t0) / (double)iters;
+    }
+    r.name = name;
+    r.val_ns = best_old;
+    r.ptr_ns = best_new;
+    return r;
+}
+
+static void print_w4(const w3_row *rows, int n, int md)
+{
+    int i;
+    if (md) {
+        printf("\n### W4: iteration (old vs cursor-based)\n\n"
+               "| workload | old (ns/op) | cursor (ns/op) | speedup |\n|---|---:|---:|---:|\n");
+        for (i = 0; i < n; i++)
+            printf("| %s | %.1f | %.1f | %.2fx |\n", rows[i].name, rows[i].val_ns, rows[i].ptr_ns,
+                   rows[i].val_ns / rows[i].ptr_ns);
+    } else {
+        printf("\nW4: iteration (old vs cursor-based)\n%-26s %12s %12s %10s\n",
+               "workload", "old ns", "cursor ns", "speedup");
+        for (i = 0; i < n; i++)
+            printf("%-26s %12.1f %12.1f %9.2fx\n", rows[i].name, rows[i].val_ns, rows[i].ptr_ns,
+                   rows[i].val_ns / rows[i].ptr_ns);
+    }
+}
+
 static void print_rows(const char *title, const row *rows, int n, int md, int with_retained)
 {
     int i;
@@ -502,7 +697,7 @@ int main(int argc, char **argv)
     char ref[512], got[512];
     size_t rn, gn, i;
     row r1[6], r2[6];
-    w3_row r3[6];
+    w3_row r3[6], r4[5];
     w1_fn f1[6] = {w1_malloc_steps, w1_malloc_fused, w1_sds, w1_mstr_nested, w1_mstr_pipe, w1_mstr_fused};
     w2_fn f2[6] = {w2_mstr_each, w2_mstr_each_prebuilt, w2_mstr_split, w2_sds, w2_malloc_dup, w2_malloc_scan};
 
@@ -511,6 +706,7 @@ int main(int argc, char **argv)
     build_csv();
     g_csv_m = mstr_from(g_csv);
     build_w3();
+    build_w4();
 
     /* all implementations must agree before anything is timed */
     rn = w1_malloc_fused(W1_IN, ref, sizeof ref);
@@ -543,5 +739,11 @@ int main(int argc, char **argv)
     r3[4] = run_w3("cmp (64B REGION)", w3_cmp_long_val, w3_cmp_long_ptr);
     r3[5] = run_w3("find (110B hay, 6B ndl)", w3_find_long_val, w3_find_long_ptr);
     print_w3(r3, 6, md);
+    r4[0] = run_w4("each: 20-field CSV (1B)", w4_each_csv_old, w4_each_csv_new);
+    r4[1] = run_w4("each: SSO <=22B (1B)", w4_each_sso_old, w4_each_sso_new);
+    r4[2] = run_w4("each: long >22B tokens", w4_each_long_old, w4_each_long_new);
+    r4[3] = run_w4("each: multi-byte delim", w4_each_multi_old, w4_each_multi_new);
+    r4[4] = run_w4("lines: mixed \\n / \\r\\n", w4_lines_old, w4_lines_new);
+    print_w4(r4, 5, md);
     return g_sink == 0;
 }
