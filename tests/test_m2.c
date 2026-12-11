@@ -266,6 +266,89 @@ static void test_iter(void)
             CHECK(n == 4);
         }
 
+        /* 64-byte block and scalar tail boundaries */
+        {
+            char buf[200];
+            size_t len;
+            /* exact 64-byte and 128-byte inputs with no delimiter */
+            memset(buf, 'x', 128);
+            mstr b64 = mstr_from_n(buf, 64), b128 = mstr_from_n(buf, 128);
+            n = 0;
+            mstr_each(t64, b64, S(",")) { CHECK(mstr_eq(t64, b64) && mstr_state(&t64) == MSTR_VIEW); n++; }
+            CHECK(n == 1);
+            n = 0;
+            mstr_each(t128, b128, S(",")) { CHECK(mstr_eq(t128, b128) && mstr_state(&t128) == MSTR_VIEW); n++; }
+            CHECK(n == 1);
+
+            /* delimiters at 0, 63, 64, 65, 127, 128 (straddling block boundary) */
+            memset(buf, 'a', 130);
+            buf[0] = ',';
+            buf[63] = ',';
+            buf[64] = ',';
+            buf[65] = ',';
+            buf[127] = ',';
+            buf[128] = ',';
+            {
+                mstr bnd = mstr_from_n(buf, 130);
+                size_t exp_lens[7] = {0, 62, 0, 0, 61, 0, 1};
+                n = 0;
+                mstr_each(tb, bnd, S(",")) {
+                    CHECK(n < 7 && mstr_len(tb) == exp_lens[n]);
+                    n++;
+                }
+                CHECK(n == 7);
+            }
+
+            /* multi-block token (> 128 bytes) followed by dense tokens and tail */
+            memset(buf, 'm', 150);
+            buf[135] = ',';
+            buf[137] = ',';
+            buf[140] = ',';
+            {
+                mstr mb = mstr_from_n(buf, 150);
+                size_t exp_lens[4] = {135, 1, 2, 9};
+                n = 0;
+                mstr_each(tm, mb, S(",")) {
+                    CHECK(n < 4 && mstr_len(tm) == exp_lens[n]);
+                    n++;
+                }
+                CHECK(n == 4);
+            }
+
+            /* \r\n straddling 64-byte and 128-byte boundaries */
+            memset(buf, 'z', 140);
+            buf[63] = '\r'; buf[64] = '\n';
+            buf[127] = '\r'; buf[128] = '\n';
+            {
+                mstr crlf_bnd = mstr_from_n(buf, 140);
+                size_t exp_lens[3] = {63, 62, 11};
+                n = 0;
+                mstr_lines(lb, crlf_bnd) {
+                    CHECK(n < 3 && mstr_len(lb) == exp_lens[n]);
+                    n++;
+                }
+                CHECK(n == 3);
+            }
+
+            /* length sweep across 0..140 bytes checking join(each) == src */
+            for (len = 0; len <= 140; len++) {
+                mstr_scope {
+                    size_t j, k = 0;
+                    mstr parts[32];
+                    for (j = 0; j < len; j++) {
+                        if (j % 7 == 0) buf[j] = ',';
+                        else if (j % 11 == 0) buf[j] = '\n';
+                        else if (j % 11 == 10 && j + 1 < len) buf[j] = '\r';
+                        else buf[j] = (char)('a' + (int)(j % 26));
+                    }
+                    mstr s = mstr_from_n(buf, len);
+                    mstr_each(tok, s, S(",")) { CHECK(k < 32); parts[k++] = tok; }
+                    CHECK(k >= 1 && mstr_eq(mstr_join(S(","), parts, k), s));
+                    mstr_lines(ln, s) { CHECK(mstr_find(ln, S("\n")) == MSTR_NPOS); }
+                }
+            }
+        }
+
         size_t cnt = 0;
         mstr *arr = mstr_split(S("x,yy,,zzz"), S(","), &cnt);
         CHECK(cnt == 4 && mstr_eq(arr[0], S("x")) && mstr_eq(arr[1], S("yy")) && mstr_is_empty(arr[2]) && mstr_eq(arr[3], S("zzz")));
