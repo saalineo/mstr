@@ -355,6 +355,116 @@ static void test_iter(void)
         CHECK(((uintptr_t)arr & 7u) == 0);
         arr = mstr_split(S(""), S(","), &cnt);
         CHECK(cnt == 1 && mstr_is_empty(arr[0]));
+        arr = mstr_split(S("abc"), S(""), &cnt);
+        CHECK(cnt == 1 && mstr_eq(arr[0], S("abc")));
+        arr = mstr_split(S(""), S(""), &cnt);
+        CHECK(cnt == 1 && mstr_is_empty(arr[0]));
+        arr = mstr_split(S("a,b"), S(","), NULL);
+        CHECK(mstr_eq(arr[0], S("a")) && mstr_eq(arr[1], S("b")));
+
+        /* leading, trailing, and consecutive delimiters (1-byte and multi-byte) */
+        arr = mstr_split(S(",a,b"), S(","), &cnt);
+        CHECK(cnt == 3 && mstr_is_empty(arr[0]) && mstr_eq(arr[1], S("a")) && mstr_eq(arr[2], S("b")));
+        arr = mstr_split(S(",,a"), S(","), &cnt);
+        CHECK(cnt == 3 && mstr_is_empty(arr[0]) && mstr_is_empty(arr[1]) && mstr_eq(arr[2], S("a")));
+        arr = mstr_split(S("a,b,"), S(","), &cnt);
+        CHECK(cnt == 3 && mstr_eq(arr[0], S("a")) && mstr_eq(arr[1], S("b")) && mstr_is_empty(arr[2]));
+        arr = mstr_split(S("a,,"), S(","), &cnt);
+        CHECK(cnt == 3 && mstr_eq(arr[0], S("a")) && mstr_is_empty(arr[1]) && mstr_is_empty(arr[2]));
+        arr = mstr_split(S(","), S(","), &cnt);
+        CHECK(cnt == 2 && mstr_is_empty(arr[0]) && mstr_is_empty(arr[1]));
+        arr = mstr_split(S(",,,"), S(","), &cnt);
+        CHECK(cnt == 4 && mstr_is_empty(arr[0]) && mstr_is_empty(arr[1]) && mstr_is_empty(arr[2]) && mstr_is_empty(arr[3]));
+        arr = mstr_split(S(",a,,b,"), S(","), &cnt);
+        CHECK(cnt == 5 && mstr_is_empty(arr[0]) && mstr_eq(arr[1], S("a")) && mstr_is_empty(arr[2]) && mstr_eq(arr[3], S("b")) && mstr_is_empty(arr[4]));
+
+        arr = mstr_split(S("::alpha::beta"), S("::"), &cnt);
+        CHECK(cnt == 3 && mstr_is_empty(arr[0]) && mstr_eq(arr[1], S("alpha")) && mstr_eq(arr[2], S("beta")));
+        arr = mstr_split(S("alpha::beta::"), S("::"), &cnt);
+        CHECK(cnt == 3 && mstr_eq(arr[0], S("alpha")) && mstr_eq(arr[1], S("beta")) && mstr_is_empty(arr[2]));
+        arr = mstr_split(S("a::::b"), S("::"), &cnt);
+        CHECK(cnt == 3 && mstr_eq(arr[0], S("a")) && mstr_is_empty(arr[1]) && mstr_eq(arr[2], S("b")));
+        arr = mstr_split(S(":::"), S("::"), &cnt);
+        CHECK(cnt == 2 && mstr_is_empty(arr[0]) && mstr_eq(arr[1], S(":")));
+        arr = mstr_split(S("::::"), S("::"), &cnt);
+        CHECK(cnt == 3 && mstr_is_empty(arr[0]) && mstr_is_empty(arr[1]) && mstr_is_empty(arr[2]));
+
+        /* 64-byte SIMD block boundary with leading, trailing, and consecutive delimiters */
+        {
+            char b65[65];
+            memset(b65, 'x', sizeof b65);
+            b65[0] = ',';
+            b65[63] = ',';
+            b65[64] = ',';
+            mstr s64 = mstr_from_n(b65, 64);
+            mstr s65 = mstr_from_n(b65, 65);
+            arr = mstr_split(s64, S(","), &cnt);
+            CHECK(cnt == 3 && mstr_is_empty(arr[0]) && mstr_len(arr[1]) == 62 && mstr_state(&arr[1]) == MSTR_VIEW && mstr_is_empty(arr[2]));
+            arr = mstr_split(s65, S(","), &cnt);
+            CHECK(cnt == 4 && mstr_is_empty(arr[0]) && mstr_len(arr[1]) == 62 && mstr_is_empty(arr[2]) && mstr_is_empty(arr[3]));
+        }
+
+        /* large token counts across the 64-token stack boundary and multiple spill doublings */
+        {
+            static const size_t counts[] = {63, 64, 65, 66, 128, 129, 256, 257, 1024};
+            size_t ci;
+            for (ci = 0; ci < sizeof counts / sizeof counts[0]; ci++) {
+                mstr_scope {
+                    size_t target = counts[ci], j, k = 0;
+                    char bigbuf[16384];
+                    size_t pos = 0, arena_before, arena_after;
+                    for (j = 0; j < target; j++) {
+                        if (j) bigbuf[pos++] = ',';
+                        if (j % 5 == 0) {
+                            /* empty token (consecutive / leading / trailing) */
+                        } else if (j % 7 == 0) {
+                            /* > 22 bytes so token becomes MSTR_VIEW */
+                            memset(bigbuf + pos, 'A' + (int)(j % 26), 25);
+                            pos += 25;
+                        } else {
+                            bigbuf[pos++] = (char)('a' + (int)(j % 26));
+                            bigbuf[pos++] = (char)('0' + (int)(j % 10));
+                        }
+                    }
+                    mstr src = mstr_from_n(bigbuf, pos);
+                    arena_before = mstr_debug_arena_used_();
+                    arr = mstr_split(src, S(","), &cnt);
+                    arena_after = mstr_debug_arena_used_();
+                    CHECK(cnt == target);
+                    CHECK(arena_after - arena_before == ((target * sizeof(mstr) + 7u) & ~(size_t)7u));
+                    mstr_each(tok, src, S(",")) {
+                        CHECK(k < cnt && mstr_eq(tok, arr[k]));
+                        CHECK(mstr_state(&tok) == mstr_state(&arr[k]));
+                        k++;
+                    }
+                    CHECK(k == cnt);
+                    CHECK(mstr_eq(mstr_join(S(","), arr, cnt), src));
+                }
+            }
+            /* > 64 consecutive delimiters (all empty tokens) and multi-byte large split */
+            mstr_scope {
+                char commas[200];
+                memset(commas, ',', sizeof commas);
+                mstr cs = mstr_from_n(commas, sizeof commas);
+                arr = mstr_split(cs, S(","), &cnt);
+                CHECK(cnt == 201);
+                for (size_t j = 0; j < cnt; j++) CHECK(mstr_is_empty(arr[j]));
+            }
+            mstr_scope {
+                char mbuf[2048];
+                size_t pos = 0, j, k = 0;
+                for (j = 0; j < 200; j++) {
+                    if (j) { mbuf[pos++] = ':'; mbuf[pos++] = ':'; }
+                    if (j % 4 != 0) { mbuf[pos++] = 'v'; mbuf[pos++] = (char)('0' + (int)(j % 10)); }
+                }
+                mstr ms = mstr_from_n(mbuf, pos);
+                arr = mstr_split(ms, S("::"), &cnt);
+                CHECK(cnt == 200);
+                mstr_each(tok, ms, S("::")) { CHECK(k < cnt && mstr_eq(tok, arr[k])); k++; }
+                CHECK(k == cnt);
+                CHECK(mstr_eq(mstr_join(S("::"), arr, cnt), ms));
+            }
+        }
     }
 }
 

@@ -88,10 +88,15 @@ static void ch_null_alloc(void)
 static int nest(int d, size_t *acc);
 static void ch_no_realloc(void)
 {
-    size_t acc = 0;
+    size_t acc = 0, cnt = 0;
     unsigned long live;
     use_allocator((unsigned long)-1, 0);
     if (nest(40, &acc) != 1 || acc != 40 * 50) _exit(3);
+    mstr_scope {
+        mstr big = mstr_repeat(S("ab,"), 300);
+        mstr *parts = mstr_split(big, S(","), &cnt);
+        if (cnt != 301 || !mstr_eq(parts[0], S("ab")) || !mstr_is_empty(parts[300])) _exit(5);
+    }
     mstr_thread_cleanup();
     live = g_child_ctr.allocs - g_child_ctr.frees;
     fprintf(stderr, "NOREALLOC allocs=%lu frees=%lu grows=%lu\n", g_child_ctr.allocs, g_child_ctr.frees, g_child_ctr.grows);
@@ -156,6 +161,12 @@ static void workload(void)
     int i;
     mstr_shared *sh;
     CHECK(nest(40, &acc) == 1 && acc == 40 * 50); /* > 16 frames: forces the frame table to grow */
+    mstr_scope {
+        size_t cnt = 0;
+        mstr s = mstr_repeat(S("x,"), 300);
+        mstr *parts = mstr_split(s, S(","), &cnt);
+        CHECK(cnt == 301 && mstr_eq(parts[0], S("x")) && mstr_is_empty(parts[300]));
+    }
     for (i = 0; i < 20; i++) mstr_scope {
         mstr huge = mstr_repeat(S("0123456789"), 40000); /* 400 KB: dedicated chunk */
         mstr_scope_t s = mstr_scope_enter();

@@ -126,6 +126,20 @@ static void d_use_after_scope_lines_src(void)
     mstr_scope { src = big(50, '\n'); }
     mstr_lines(ln, src) { (void)ln; }
 }
+static void d_use_after_scope_split_src(void)
+{
+    mstr src = S("");
+    size_t cnt = 0;
+    mstr_scope { src = big(50, ','); }
+    (void)mstr_split(src, S(","), &cnt);
+}
+static void d_use_after_scope_split_delim(void)
+{
+    mstr delim = S("");
+    size_t cnt = 0;
+    mstr_scope { delim = big(30, ','); }
+    (void)mstr_split(S(""), delim, &cnt);
+}
 static void d_null_eq_p_a(void) { mstr x = S("x"); (void)mstr_eq_p(NULL, &x); }
 static void d_null_eq_p_b(void) { mstr x = S("x"); (void)mstr_eq_p(&x, NULL); }
 static void d_null_cmp_p_a(void) { mstr x = S("x"); (void)mstr_cmp_p(NULL, &x); }
@@ -244,6 +258,8 @@ int main(void)
     expect_death("mstr_each dead src", d_use_after_scope_each_src, "used after it ended", "test_death.c:");
     expect_death("mstr_each dead delim", d_use_after_scope_each_delim, "used after it ended", "test_death.c:");
     expect_death("mstr_lines dead src", d_use_after_scope_lines_src, "used after it ended", "test_death.c:");
+    expect_death("mstr_split dead src", d_use_after_scope_split_src, "used after it ended", "test_death.c:");
+    expect_death("mstr_split dead delim", d_use_after_scope_split_delim, "used after it ended", "test_death.c:");
     expect_death("mstr_eq_p null a", d_null_eq_p_a, "null pointer", NULL);
     expect_death("mstr_eq_p null b", d_null_eq_p_b, "null pointer", NULL);
     expect_death("mstr_cmp_p null a", d_null_cmp_p_a, "null pointer", NULL);

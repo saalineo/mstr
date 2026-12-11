@@ -1111,17 +1111,84 @@ int mstr_iter_next_(mstr *tok, mstr *it)
     return 1;
 }
 
+#define SPLIT_STACK_CAP 64u
+
+/* Spill from the bounded stack buffer to the heap, then double on demand. */
+static size_t *split_grow_(size_t *offs, size_t *cap, size_t *stack_offs)
+{
+    size_t old_cap = *cap;
+    size_t ncap = (old_cap <= ((size_t)-1 / sizeof(size_t)) / 2u) ? old_cap * 2u : add_(old_cap, 1u);
+    size_t bytes = mul_(ncap, sizeof(size_t));
+    if (offs == stack_offs) {
+        size_t *heap = (size_t *)mm_alloc(bytes);
+        memcpy(heap, stack_offs, old_cap * sizeof(size_t));
+        *cap = ncap;
+        return heap;
+    }
+    *cap = ncap;
+    return (size_t *)mm_grow(offs, old_cap * sizeof(size_t), bytes);
+}
+
 mstr *mstr_split(mstr s, mstr delim, size_t *count)
 {
-    size_t n = 0, k = 0;
-    mstr tok = mstr_empty(), it[3];
+    size_t n = mstr_len_p_(&s);
+    size_t dl = mstr_len_p_(&delim);
+    const char *p = iter_raw_ptr_(&s);
+    size_t stack_offs[SPLIT_STACK_CAP];
+    size_t *offs = stack_offs;
+    size_t cap = SPLIT_STACK_CAP, k = 0, ntok, i, start;
     mstr *out;
-    it[0] = s; it[1] = delim; it[2] = mstr_empty();
-    while (mstr_iter_next_(&tok, it)) n++;
-    out = (mstr *)mstr_scope_alloc(mul_(n, sizeof(mstr)));
-    it[0] = s; it[1] = delim; it[2] = mstr_empty();
-    while (mstr_iter_next_(&tok, it)) out[k++] = tok;
-    if (count) *count = n;
+
+    if (dl == 0) {
+        out = (mstr *)mstr_scope_alloc(sizeof(mstr));
+        iter_set_tok_(&out[0], &s, p, 0, n);
+        if (count) *count = 1u;
+        return out;
+    }
+
+    if (dl == 1) {
+        unsigned char ch = (unsigned char)iter_raw_ptr_(&delim)[0];
+        size_t scan = 0;
+        while (n - scan >= 64u) {
+            uint64_t m = iter_mask64_(p + scan, ch);
+            while (m != 0) {
+                unsigned tz = iter_ctz64_(m);
+                m &= m - 1u;
+                if (k == cap) offs = split_grow_(offs, &cap, stack_offs);
+                offs[k++] = scan + tz;
+            }
+            scan += 64u;
+        }
+        for (; scan < n; scan++) {
+            if ((unsigned char)p[scan] == ch) {
+                if (k == cap) offs = split_grow_(offs, &cap, stack_offs);
+                offs[k++] = scan;
+            }
+        }
+    } else {
+        const char *dp = iter_raw_ptr_(&delim);
+        size_t pos = 0;
+        while (n - pos >= dl) {
+            size_t found = raw_find(p + pos, n - pos, dp, dl);
+            if (found == MSTR_NPOS) break;
+            if (k == cap) offs = split_grow_(offs, &cap, stack_offs);
+            offs[k++] = pos + found;
+            pos += found + dl;
+        }
+    }
+
+    ntok = add_(k, 1u);
+    out = (mstr *)mstr_scope_alloc(mul_(ntok, sizeof(mstr)));
+    start = 0;
+    for (i = 0; i < k; i++) {
+        size_t end = offs[i];
+        iter_set_tok_(&out[i], &s, p, start, end - start);
+        start = end + dl;
+    }
+    iter_set_tok_(&out[k], &s, p, start, n - start);
+
+    if (offs != stack_offs) mm_free(offs);
+    if (count) *count = ntok;
     return out;
 }
 
