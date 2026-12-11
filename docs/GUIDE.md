@@ -330,8 +330,10 @@ int main(void)
 }
 ```
 
-Output: `[a][b][][c]`. Tokens are slices of the source, so nothing is allocated. `break` works.
-You can nest `mstr_each`.
+Output: `[a][b][][c]`. Iteration advances a forward cursor over the immutable source string without re-slicing or
+copying tails (validating the source and delimiter once on entry in checked mode). Tokens of 22 bytes or fewer
+are returned as SSO values; longer tokens are zero-copy VIEWs into the source. Nothing is allocated, `break`
+works, and you can nest `mstr_each`.
 
 Rules: `"a,b,,c"` gives four tokens (empty fields are kept); `""` gives one empty token; an empty delimiter gives
 the whole string once; the delimiter may be longer than one byte.

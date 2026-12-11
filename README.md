@@ -255,31 +255,32 @@ toolchain that does not support it.
 
 ## Performance, honestly
 
-Measured on an i5-11400H, gcc 16 `-O2`, against vendored SDS and hand-written C
+Measured on an i5-11400H, gcc 16 `-O2` (`-DMSTR_LTO=OFF`), against vendored SDS and hand-written C
 (full tables and method in `docs/BENCHMARKS.md`). All implementations are checked to produce the same bytes.
 
 | trim + upper + replace on a 110-byte line | malloc calls/op | ns/op |
 |---|---:|---:|
-| hand-written C, fused loop | 1 | 23 |
-| hand-written C, step by step | 3 | 54 |
-| SDS (in place) | 1 | 208 |
-| **mstr, nested calls** | **0** | 199 |
-| **mstr, `MSTR_PIPE`** | **0** | 236 |
+| hand-written C, fused loop | 1 | 20 |
+| hand-written C, step by step | 3 | 50 |
+| **mstr, fused transform** | **0** | 107 |
+| **mstr, nested calls** | **0** | 179 |
+| SDS (in place) | 1 | 187 |
+| **mstr, `MSTR_PIPE`** | **0** | 210 |
 
 | split a 20-field CSV line, sum trimmed lengths | malloc calls/op | ns/op |
 |---|---:|---:|
-| hand-written C, pointer scan | 0 | 105 |
-| hand-written C, `strdup` each field | 21 | 590 |
-| **mstr, `mstr_each` (lazy)** | **0** | 757 |
-| **mstr, `mstr_split` (array)** | **0** | 1328 |
-| SDS `sdssplitlen` | 24 | 1316 |
+| hand-written C, pointer scan | 0 | 97 |
+| **mstr, `mstr_each` (lazy)** | **0** | 480 |
+| hand-written C, `strdup` each field | 21 | 513 |
+| **mstr, `mstr_split` (array)** | **0** | 572 |
+| SDS `sdssplitlen` | 24 | 1070 |
 
-**What this says:** mstr removes every `malloc`/`free` from these tasks (the arena is reclaimed by the scope),
-and it is on par with SDS on throughput. It is **not faster than careful hand-written C**, which wins by 4 to 9x
-on these micro-tasks; `mstr_each` is even slower than a version that calls `malloc` 21 times. The cost
-is the by-value 24-byte representation and, without LTO, non-inlined library calls. You buy memory safety and
-simplicity, not speed. `MSTR_PIPE` halves the bytes still held after a chain (112 vs 224 here) but
-does **not** reduce the number of arena allocations, and costs about 19% more time.
+**What this says:** mstr removes every `malloc`/`free` from these tasks (the arena is reclaimed by the scope).
+It is **not faster than careful pointer-scanning C**, which wins by ~5–9x on these micro-tasks, though
+cursor-based `mstr_each` now beats the 21-`malloc` `strdup` version and both `mstr_each` and `mstr_split`
+beat SDS. The remaining cost is the by-value 24-byte representation and, without LTO, non-inlined library
+calls. You buy memory safety and simplicity, not raw C speed. `MSTR_PIPE` halves the bytes still held after
+a chain (112 vs 224 here) but does **not** reduce the number of arena allocations, and adds move overhead.
 
 When a normalisation chain is a measured hot path, use
 `mstr_trim_case_replace_all(s, MSTR_ASCII_UPPER, from, to)`. It is equivalent to
