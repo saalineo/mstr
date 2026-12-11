@@ -566,6 +566,69 @@ static size_t w4_lines_1k_new(long iters)
     return acc;
 }
 
+/* W5: split (two-pass vs one-pass) */
+static mstr g_w5_5k_csv;
+static void build_w5(void)
+{
+    char buf[8192];
+    size_t pos = 0, i;
+    for (i = 0; i < 500; i++) {
+        int len = sprintf(buf + pos, "f%03zu-%s%s", i, (i & 1) ? "alpha" : "beta-gamma", i + 1 < 500 ? "," : "");
+        pos += (size_t)len;
+    }
+    g_w5_5k_csv = mstr_from_n(buf, pos);
+}
+
+static mstr *w5_two_pass_split(mstr s, mstr delim, size_t *count)
+{
+    size_t n = 0, k = 0;
+    mstr tok = mstr_empty(), it[3];
+    mstr *out;
+    it[0] = s; it[1] = delim; it[2] = mstr_empty();
+    while (mstr_iter_next_(&tok, it)) n++;
+    out = (mstr *)mstr_scope_alloc(n * sizeof(mstr));
+    it[0] = s; it[1] = delim; it[2] = mstr_empty();
+    while (mstr_iter_next_(&tok, it)) out[k++] = tok;
+    if (count) *count = n;
+    return out;
+}
+
+static size_t w5_run_two_pass(mstr s, mstr delim, long iters)
+{
+    size_t acc = 0;
+    long i;
+    for (i = 0; i < iters; i++) mstr_scope {
+        size_t n = 0, j;
+        mstr *parts = w5_two_pass_split(s, delim, &n);
+        for (j = 0; j < n; j++) acc += mstr_len(parts[j]) + 1u;
+    }
+    return acc;
+}
+static size_t w5_run_one_pass(mstr s, mstr delim, long iters)
+{
+    size_t acc = 0;
+    long i;
+    for (i = 0; i < iters; i++) mstr_scope {
+        size_t n = 0, j;
+        mstr *parts = mstr_split(s, delim, &n);
+        for (j = 0; j < n; j++) acc += mstr_len(parts[j]) + 1u;
+    }
+    return acc;
+}
+
+static size_t w5_csv_old(long iters) { return w5_run_two_pass(g_csv_m, S(","), iters); }
+static size_t w5_csv_new(long iters) { return w5_run_one_pass(g_csv_m, S(","), iters); }
+static size_t w5_sso_old(long iters) { return w5_run_two_pass(g_w4_sso, S(","), iters); }
+static size_t w5_sso_new(long iters) { return w5_run_one_pass(g_w4_sso, S(","), iters); }
+static size_t w5_long_old(long iters) { return w5_run_two_pass(g_w4_long, S(","), iters); }
+static size_t w5_long_new(long iters) { return w5_run_one_pass(g_w4_long, S(","), iters); }
+static size_t w5_multi_old(long iters) { return w5_run_two_pass(g_w4_multi, S("::"), iters); }
+static size_t w5_multi_new(long iters) { return w5_run_one_pass(g_w4_multi, S("::"), iters); }
+static size_t w5_1k_old(long iters) { return w5_run_two_pass(g_w4_1k_csv, S(","), iters); }
+static size_t w5_1k_new(long iters) { return w5_run_one_pass(g_w4_1k_csv, S(","), iters); }
+static size_t w5_5k_old(long iters) { return w5_run_two_pass(g_w5_5k_csv, S(","), iters); }
+static size_t w5_5k_new(long iters) { return w5_run_one_pass(g_w5_5k_csv, S(","), iters); }
+
 /* ================= harness ================= */
 typedef size_t (*w1_fn)(const char *, char *, size_t);
 typedef size_t (*w2_fn)(const char *);
@@ -719,6 +782,24 @@ static void print_w4(const w3_row *rows, int n, int md)
     }
 }
 
+static void print_w5(const w3_row *rows, int n, int md)
+{
+    int i;
+    if (md) {
+        printf("\n### W5: mstr_split (two-pass vs one-pass)\n\n"
+               "| workload | two-pass (ns/op) | one-pass (ns/op) | speedup |\n|---|---:|---:|---:|\n");
+        for (i = 0; i < n; i++)
+            printf("| %s | %.1f | %.1f | %.2fx |\n", rows[i].name, rows[i].val_ns, rows[i].ptr_ns,
+                   rows[i].val_ns / rows[i].ptr_ns);
+    } else {
+        printf("\nW5: mstr_split (two-pass vs one-pass)\n%-26s %12s %12s %10s\n",
+               "workload", "two-pass ns", "one-pass ns", "speedup");
+        for (i = 0; i < n; i++)
+            printf("%-26s %12.1f %12.1f %9.2fx\n", rows[i].name, rows[i].val_ns, rows[i].ptr_ns,
+                   rows[i].val_ns / rows[i].ptr_ns);
+    }
+}
+
 static void print_rows(const char *title, const row *rows, int n, int md, int with_retained)
 {
     int i;
@@ -744,7 +825,7 @@ int main(int argc, char **argv)
     char ref[512], got[512];
     size_t rn, gn, i;
     row r1[6], r2[6];
-    w3_row r3[6], r4[7];
+    w3_row r3[6], r4[7], r5[6];
     w1_fn f1[6] = {w1_malloc_steps, w1_malloc_fused, w1_sds, w1_mstr_nested, w1_mstr_pipe, w1_mstr_fused};
     w2_fn f2[6] = {w2_mstr_each, w2_mstr_each_prebuilt, w2_mstr_split, w2_sds, w2_malloc_dup, w2_malloc_scan};
 
@@ -754,6 +835,7 @@ int main(int argc, char **argv)
     g_csv_m = mstr_from(g_csv);
     build_w3();
     build_w4();
+    build_w5();
 
     /* all implementations must agree before anything is timed */
     rn = w1_malloc_fused(W1_IN, ref, sizeof ref);
@@ -794,5 +876,12 @@ int main(int argc, char **argv)
     r4[5] = run_w4("each: ~1.3KB CSV (1B)", w4_each_1k_old, w4_each_1k_new);
     r4[6] = run_w4("lines: ~1.1KB (\\n/\\r\\n)", w4_lines_1k_old, w4_lines_1k_new);
     print_w4(r4, 7, md);
+    r5[0] = run_w4("split: 20-field CSV (1B)", w5_csv_old, w5_csv_new);
+    r5[1] = run_w4("split: SSO <=22B (1B)", w5_sso_old, w5_sso_new);
+    r5[2] = run_w4("split: long >22B tokens", w5_long_old, w5_long_new);
+    r5[3] = run_w4("split: multi-byte delim", w5_multi_old, w5_multi_new);
+    r5[4] = run_w4("split: ~1.3KB CSV (120)", w5_1k_old, w5_1k_new);
+    r5[5] = run_w4("split: ~5.5KB CSV (500)", w5_5k_old, w5_5k_new);
+    print_w5(r5, 6, md);
     return g_sink == 0;
 }
