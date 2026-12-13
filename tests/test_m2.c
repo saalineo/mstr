@@ -60,6 +60,53 @@ static void test_replace(void)
         CHECK(mstr_eq(grown, S("x[a long replacement text]y[a long replacement text]z")));
         mstr nul = mstr_replace_all(mstr_from_n("a\0b\0c", 5), mstr_from_n("\0", 1), S("--"));
         CHECK(mstr_eq(nul, S("a--b--c")));
+
+        /* Stack-cache boundaries for fl > 1 (cache holds 64 match offsets):
+         * 0 matches, exactly 64 matches, and >64 matches (expansion, contraction,
+         * empty replacement, and overlapping patterns across the boundary). */
+        {
+            static const size_t counts[] = {0, 64, 65, 100};
+            size_t ci, k;
+            for (ci = 0; ci < sizeof(counts) / sizeof(counts[0]); ci++) {
+                size_t n = counts[ci];
+                mstr in = mstr_cat(mstr_repeat(S("x-ab-"), n), S("tail"));
+                mstr exp_grow = mstr_cat(mstr_repeat(S("x-ABCDEF-"), n), S("tail"));
+                mstr exp_shrink = mstr_cat(mstr_repeat(S("x-Z-"), n), S("tail"));
+                mstr exp_empty = mstr_cat(mstr_repeat(S("x--"), n), S("tail"));
+                if (n == 0) {
+                    mstr long_in = mstr_repeat(S("x-yz-"), 20);
+                    size_t arena_b = mstr_debug_arena_used_();
+                    mstr z = mstr_replace_all(in, S("ab"), S("ABCDEF"));
+                    mstr zl = mstr_replace_all(long_in, S("ab"), S("ABCDEF"));
+                    CHECK(mstr_eq(z, in) && mstr_ptr(&zl) == mstr_ptr(&long_in) &&
+                          mstr_debug_arena_used_() == arena_b);
+                } else {
+                    CHECK(mstr_eq(mstr_replace_all(in, S("ab"), S("ABCDEF")), exp_grow));
+                    CHECK(mstr_eq(mstr_replace_all(in, S("ab"), S("Z")), exp_shrink));
+                    CHECK(mstr_eq(mstr_replace_all(in, S("ab"), S("")), exp_empty));
+                }
+                /* Single replacement should only touch the first match. */
+                if (n > 0) {
+                    mstr exp_one = mstr_cat(S("x-ABCDEF-"),
+                                            mstr_cat(mstr_repeat(S("x-ab-"), n - 1), S("tail")));
+                    CHECK(mstr_eq(mstr_replace(in, S("ab"), S("ABCDEF")), exp_one));
+                }
+            }
+            /* Overlapping pattern across the 64-match boundary: "aa" in 2*n + 1 'a's */
+            for (k = 64; k <= 66; k++) {
+                mstr aas = mstr_repeat(S("a"), 2 * k + 1);
+                mstr exp_ov = mstr_cat(mstr_repeat(S("b"), k), S("a"));
+                CHECK(mstr_eq(mstr_replace_all(aas, S("aa"), S("b")), exp_ov));
+            }
+            /* Overlapping pattern "aba" in "ababa..." crossing cache boundary */
+            {
+                mstr in_ov = mstr_repeat(S("ab"), 131); /* 262 bytes: "ab" repeated */
+                /* "ababa" contains non-overlapping "aba" starting at 0, 4, 8, ... */
+                size_t expected_hits = (mstr_len(in_ov) >= 3) ? (mstr_len(in_ov) - 3) / 4 + 1 : 0;
+                mstr got = mstr_replace_all(in_ov, S("aba"), S("XXXX"));
+                CHECK(mstr_len(got) == mstr_len(in_ov) + expected_hits);
+            }
+        }
     }
 }
 

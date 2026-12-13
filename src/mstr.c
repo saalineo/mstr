@@ -692,27 +692,42 @@ static mstr replace_(mstr s, mstr from, mstr to, int all)
         }
         return r;
     }
-    for (pos = 0; pos <= sl;) {
-        size_t i = raw_find(sp + pos, sl - pos, fp, fl);
-        if (i == MSTR_NPOS) break;
-        count++;
-        pos += i + fl;
-        if (!all) break;
+    {
+        enum { REPLACE_CACHE_CAP = 64 };
+        size_t hits[REPLACE_CACHE_CAP];
+        size_t cached = 0, k;
+        for (pos = 0; pos <= sl;) {
+            size_t i = raw_find(sp + pos, sl - pos, fp, fl);
+            if (i == MSTR_NPOS) break;
+            if (cached < (size_t)REPLACE_CACHE_CAP) hits[cached++] = pos + i;
+            count++;
+            pos += i + fl;
+            if (!all) break;
+        }
+        if (count == 0) return s;
+        /* new length = sl - count*fl + count*tl, computed without underflow */
+        nl = add_(sl - mul_(count, fl), mul_(count, tl));
+        d = new_(nl, &r);
+        pos = 0;
+        for (k = 0; k < cached; k++) {
+            size_t gap = hits[k] - pos;
+            if (gap) memcpy(d, sp + pos, gap);
+            d += gap;
+            if (tl) memcpy(d, tp, tl);
+            d += tl;
+            pos = hits[k] + fl;
+        }
+        for (count -= cached; count; count--) {
+            size_t i = raw_find(sp + pos, sl - pos, fp, fl);
+            if (i) memcpy(d, sp + pos, i);
+            d += i;
+            if (tl) memcpy(d, tp, tl);
+            d += tl;
+            pos += i + fl;
+        }
+        if (sl - pos) memcpy(d, sp + pos, sl - pos);
+        return r;
     }
-    if (count == 0) return s;
-    /* new length = sl - count*fl + count*tl, computed without underflow */
-    nl = add_(sl - mul_(count, fl), mul_(count, tl));
-    d = new_(nl, &r);
-    for (pos = 0; count; count--) {
-        size_t i = raw_find(sp + pos, sl - pos, fp, fl);
-        if (i) memcpy(d, sp + pos, i);
-        d += i;
-        if (tl) memcpy(d, tp, tl);
-        d += tl;
-        pos += i + fl;
-    }
-    if (sl - pos) memcpy(d, sp + pos, sl - pos);
-    return r;
 }
 
 mstr mstr_replace(mstr s, mstr from, mstr to) { return replace_(s, from, to, 0); }
