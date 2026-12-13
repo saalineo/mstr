@@ -26,6 +26,9 @@ extern size_t mstr_test_simd_find_byte_(const char *p, size_t len, unsigned char
 extern size_t mstr_test_find_byte_scalar_(const char *p, size_t len, unsigned char ch);
 extern size_t mstr_test_simd_count_byte_(const char *p, size_t len, unsigned char ch);
 extern size_t mstr_test_count_byte_scalar_(const char *p, size_t len, unsigned char ch);
+extern int mstr_test_u8_valid_scalar_(const char *p, size_t len);
+extern int mstr_test_u8_valid_short_swar_(const char *p, size_t len);
+extern int mstr_test_u8_valid_bytes_(const char *p, size_t len);
 
 static int g_run, g_fail;
 
@@ -236,12 +239,205 @@ static void test_public_apis_sso_and_unpadded_views(void)
     }
 }
 
+static uint32_t u8_rng_(uint32_t *st)
+{
+    uint32_t x = *st;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *st = x;
+    return x;
+}
+
+static void check_u8_both_(const char *p, size_t n, int expected)
+{
+    int sc = mstr_test_u8_valid_scalar_(p, n);
+    int sw = mstr_test_u8_valid_short_swar_(p, n);
+    int bt = mstr_test_u8_valid_bytes_(p, n);
+    CHECK(sc == expected);
+    CHECK(sw == sc);
+    CHECK(bt == sc);
+    mstr_scope {
+        mstr s = mstr_from_n(p, n);
+        CHECK(mstr_u8_valid(s) == sc);
+    }
+}
+
+static void test_utf8_validation(void)
+{
+    static const struct { const char *s; size_t n; int ok; } cases[] = {
+        /* ASCII */
+        { "", 0, 1 },
+        { "a", 1, 1 },
+        { "hello world", 11, 1 },
+        { "0123456789abcdef", 16, 1 },
+        { "0123456789abcdef012345", 22, 1 },
+        /* Valid multibyte boundaries */
+        { "\xC2\x80", 2, 1 },             /* U+0080 */
+        { "\xDF\xBF", 2, 1 },             /* U+07FF */
+        { "\xE0\xA0\x80", 3, 1 },         /* U+0800 */
+        { "\xED\x9F\xBF", 3, 1 },         /* U+D7FF */
+        { "\xEE\x80\x80", 3, 1 },         /* U+E000 */
+        { "\xEF\xBF\xBF", 3, 1 },         /* U+FFFF */
+        { "\xF0\x90\x80\x80", 4, 1 },     /* U+10000 */
+        { "\xF4\x8F\xBF\xBF", 4, 1 },     /* U+10FFFF */
+        /* Overlong encodings */
+        { "\xC0\x80", 2, 0 },
+        { "\xC1\xBF", 2, 0 },
+        { "\xE0\x80\x80", 3, 0 },
+        { "\xE0\x9F\xBF", 3, 0 },
+        { "\xF0\x80\x80\x80", 4, 0 },
+        { "\xF0\x8F\xBF\xBF", 4, 0 },
+        /* Surrogates and > U+10FFFF */
+        { "\xED\xA0\x80", 3, 0 },
+        { "\xED\xBF\xBF", 3, 0 },
+        { "\xF4\x90\x80\x80", 4, 0 },
+        { "\xF5\x80\x80\x80", 4, 0 },
+        { "\xFF", 1, 0 },
+        /* Incomplete sequences */
+        { "\xC2", 1, 0 },
+        { "\xE2\x82", 2, 0 },
+        { "\xF0\x9F\x98", 3, 0 },
+        /* Invalid continuation bytes */
+        { "\x80", 1, 0 },
+        { "\xBF", 1, 0 },
+        { "\xC2\x41", 2, 0 },
+        { "\xE2\x28\xA1", 3, 0 },
+        { "\xE2\x82\x28", 3, 0 },
+        { "\xF0\x90\x80\x41", 4, 0 },
+        { "\xF0\x28\x8C\x28", 4, 0 },
+        { "\x80\x80\x80\x80", 4, 0 },
+        { "a\x80", 2, 0 },
+        { "\xC2\x80\x80", 3, 0 },
+        { "\xE2\x82\xAC\x80", 4, 0 },
+        { "\xF0\x9F\x98\x80\x80", 5, 0 }
+    };
+    size_t i, off, len;
+    char buf[256];
+    uint32_t rng = 0x12345678u;
+
+    /* Unit cases */
+    for (i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        check_u8_both_(cases[i].s, cases[i].n, cases[i].ok);
+    }
+
+    /* ASCII sweep across short/SSO, SWAR, 64-byte SIMD, and tail boundaries */
+    memset(buf, 'A', sizeof buf);
+    for (len = 0; len <= 192u; len++) {
+        check_u8_both_(buf, len, 1);
+    }
+
+    /* Valid multibyte sequences straddling 64-byte block boundaries */
+    for (off = 60u; off <= 66u; off++) {
+        static const struct { const char *seq; size_t len; } seqs[] = {
+            { "\xC3\xA9", 2 },             /* é */
+            { "\xE2\x82\xAC", 3 },         /* € */
+            { "\xF0\x9F\x98\x80", 4 }      /* 😀 */
+        };
+        size_t si;
+        for (si = 0; si < sizeof seqs / sizeof seqs[0]; si++) {
+            /* Valid sequence straddling boundary */
+            memset(buf, 'x', 128u);
+            memcpy(buf + off, seqs[si].seq, seqs[si].len);
+            check_u8_both_(buf, 128u, 1);
+
+            /* Incomplete sequence at exact end of 64-byte and 65-byte buffers */
+            if (seqs[si].len > 1u) {
+                size_t k;
+                for (k = 1u; k < seqs[si].len; k++) {
+                    size_t total = 64u;
+                    char *exact = (char *)malloc(total);
+                    CHECK(exact != NULL);
+                    if (exact) {
+                        memset(exact, 'x', total);
+                        memcpy(exact + (total - k), seqs[si].seq, k);
+                        check_u8_both_(exact, total, 0);
+                        free(exact);
+                    }
+                    total = 65u;
+                    exact = (char *)malloc(total);
+                    CHECK(exact != NULL);
+                    if (exact) {
+                        memset(exact, 'x', total);
+                        memcpy(exact + (total - k), seqs[si].seq, k);
+                        check_u8_both_(exact, total, 0);
+                        free(exact);
+                    }
+                }
+            }
+
+            /* Corrupt each valid sequence at boundary with bad bytes */
+            memset(buf, 'x', 128u);
+            memcpy(buf + off, seqs[si].seq, seqs[si].len);
+            buf[off + seqs[si].len - 1u] = 'Z';
+            check_u8_both_(buf, 128u, 0);
+        }
+    }
+
+    /* Differential fuzz: random mixes of valid UTF-8 and random bytes */
+    for (i = 0; i < 1000u; i++) {
+        size_t n = (size_t)(u8_rng_(&rng) % 193u);
+        size_t pos = 0;
+        int mode = (int)(u8_rng_(&rng) % 3u);
+        while (pos < n) {
+            uint32_t r = u8_rng_(&rng);
+            if (mode == 0 && (r % 16u) != 0u) {
+                /* Mostly ASCII */
+                buf[pos++] = (char)(r & 0x7Fu);
+            } else if (mode == 1) {
+                /* Valid UTF-8 stream */
+                size_t rem = n - pos;
+                unsigned kind = r % 4u;
+                if (kind == 0 || rem == 1u) {
+                    buf[pos++] = (char)(r & 0x7Fu);
+                } else if (kind == 1 || rem == 2u) {
+                    buf[pos++] = (char)(0xC2u + (r % 30u));
+                    buf[pos++] = (char)(0x80u + ((r >> 8) & 0x3Fu));
+                } else if (kind == 2 || rem == 3u) {
+                    buf[pos++] = (char)0xE2u;
+                    buf[pos++] = (char)(0x80u + ((r >> 8) & 0x3Fu));
+                    buf[pos++] = (char)(0x80u + ((r >> 16) & 0x3Fu));
+                } else {
+                    buf[pos++] = (char)0xF0u;
+                    buf[pos++] = (char)(0x90u + ((r >> 8) % 0x30u));
+                    buf[pos++] = (char)(0x80u + ((r >> 16) & 0x3Fu));
+                    buf[pos++] = (char)(0x80u + ((r >> 24) & 0x3Fu));
+                }
+            } else {
+                buf[pos++] = (char)(r & 0xFFu);
+            }
+        }
+        {
+            int sc = mstr_test_u8_valid_scalar_(buf, n);
+            CHECK(mstr_test_u8_valid_short_swar_(buf, n) == sc);
+            CHECK(mstr_test_u8_valid_bytes_(buf, n) == sc);
+        }
+    }
+
+    /* Differential test: all 2-byte pairs (b0, b1) at offset 63 (straddling 64B boundary) */
+    {
+        unsigned b0, b1;
+        memset(buf, 'a', 68u);
+        for (b0 = 0; b0 < 256u; b0++) {
+            buf[63] = (char)(unsigned char)b0;
+            for (b1 = 0; b1 < 256u; b1++) {
+                int sc;
+                buf[64] = (char)(unsigned char)b1;
+                sc = mstr_test_u8_valid_scalar_(buf, 68u);
+                CHECK(mstr_test_u8_valid_short_swar_(buf, 68u) == sc);
+                CHECK(mstr_test_u8_valid_bytes_(buf, 68u) == sc);
+            }
+        }
+    }
+}
+
 int main(void)
 {
     test_bit_helpers();
     test_mask64_unaligned();
     test_find_and_count_short_unaligned_and_exact();
     test_public_apis_sso_and_unpadded_views();
+    test_utf8_validation();
     printf("simd_enabled=%d little_endian=%d: %d checks, %d failed\n",
            mstr_test_simd_enabled_(), mstr_test_little_endian_(), g_run, g_fail);
     return g_fail != 0;
