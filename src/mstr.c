@@ -555,6 +555,9 @@ typedef char iter_size_fits_[(sizeof(size_t) <= 8) ? 1 : -1];
 
 /* --- Portable scalar references --- */
 
+#if defined(MSTR_TEST_SIMD) || \
+    (!((defined(__GNUC__) || defined(__clang__)) && !defined(MSTR_NO_GNU_EXT)) && \
+     !(defined(_MSC_VER) && defined(_M_X64)))
 static inline unsigned simd_ctz64_scalar_(uint64_t m)
 {
     static const unsigned debruijn[64] = {
@@ -565,7 +568,10 @@ static inline unsigned simd_ctz64_scalar_(uint64_t m)
     };
     return debruijn[((m & ((uint64_t)0 - m)) * 0x03f79d71b4cb0a89ull) >> 58];
 }
+#endif
 
+#if defined(MSTR_TEST_SIMD) || \
+    (MSTR_SIMD_ENABLED && !((defined(__GNUC__) || defined(__clang__)) && !defined(MSTR_NO_GNU_EXT)))
 static inline unsigned simd_popcount64_scalar_(uint64_t m)
 {
     m -= (m >> 1) & 0x5555555555555555ull;
@@ -573,7 +579,9 @@ static inline unsigned simd_popcount64_scalar_(uint64_t m)
     m = (m + (m >> 4)) & 0x0f0f0f0f0f0f0f0full;
     return (unsigned)((m * 0x0101010101010101ull) >> 56);
 }
+#endif
 
+#if defined(MSTR_TEST_SIMD) || !MSTR_SIMD_ENABLED
 static inline uint64_t simd_mask64_scalar_(const char *p, unsigned char ch)
 {
     uint64_t mask = 0;
@@ -583,6 +591,7 @@ static inline uint64_t simd_mask64_scalar_(const char *p, unsigned char ch)
     }
     return mask;
 }
+#endif
 
 static inline size_t simd_find_byte_scalar_(const char *p, size_t len, unsigned char ch)
 {
@@ -606,7 +615,9 @@ static inline size_t simd_count_byte_scalar_(const char *p, size_t len, unsigned
 
 #if (defined(__GNUC__) || defined(__clang__)) && !defined(MSTR_NO_GNU_EXT)
 static inline unsigned iter_ctz64_(uint64_t m) { return (unsigned)__builtin_ctzll(m); }
+#if defined(MSTR_TEST_SIMD) || MSTR_SIMD_ENABLED
 static inline unsigned iter_popcount64_(uint64_t m) { return (unsigned)__builtin_popcountll(m); }
+#endif
 #elif defined(_MSC_VER) && defined(_M_X64)
 #include <intrin.h>
 static inline unsigned iter_ctz64_(uint64_t m)
@@ -615,10 +626,14 @@ static inline unsigned iter_ctz64_(uint64_t m)
     _BitScanForward64(&idx, m);
     return (unsigned)idx;
 }
+#if defined(MSTR_TEST_SIMD) || MSTR_SIMD_ENABLED
 static inline unsigned iter_popcount64_(uint64_t m) { return simd_popcount64_scalar_(m); }
+#endif
 #else
 static inline unsigned iter_ctz64_(uint64_t m) { return simd_ctz64_scalar_(m); }
+#if defined(MSTR_TEST_SIMD) || MSTR_SIMD_ENABLED
 static inline unsigned iter_popcount64_(uint64_t m) { return simd_popcount64_scalar_(m); }
+#endif
 #endif
 
 /* --- C99-compatible SWAR helpers (memcpy for unaligned loads) --- */
