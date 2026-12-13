@@ -10,16 +10,43 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-#if !defined(MSTR_NO_SIMD)
-#if defined(__AVX2__)
+/* Architecture-specific SIMD feature detection.
+ * SIMD is strictly optional: defining MSTR_NO_SIMD forces portable SWAR/scalar paths. */
+#if (defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__) || \
+    defined(_WIN32) || defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86) || \
+    defined(__aarch64__) || defined(_M_ARM64)
+#define MSTR_LITTLE_ENDIAN_ 1
+#else
+#define MSTR_LITTLE_ENDIAN_ 0
+#endif
+
+#if !defined(MSTR_NO_SIMD) && defined(__AVX2__)
+#define MSTR_SIMD_AVX2 1
+#define MSTR_SIMD_SSE2 0
+#define MSTR_SIMD_NEON 0
+#define MSTR_SIMD_ENABLED 1
 #include <immintrin.h>
-#elif defined(__SSE2__) || (defined(_MSC_VER) && defined(_M_X64))
+#elif !defined(MSTR_NO_SIMD) && (defined(__SSE2__) || (defined(_MSC_VER) && defined(_M_X64)))
+#define MSTR_SIMD_AVX2 0
+#define MSTR_SIMD_SSE2 1
+#define MSTR_SIMD_NEON 0
+#define MSTR_SIMD_ENABLED 1
 #include <emmintrin.h>
-#elif (defined(__aarch64__) || defined(_M_ARM64)) && \
-    (!defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+#elif !defined(MSTR_NO_SIMD) && (defined(__aarch64__) || defined(_M_ARM64)) && MSTR_LITTLE_ENDIAN_
+#define MSTR_SIMD_AVX2 0
+#define MSTR_SIMD_SSE2 0
+#define MSTR_SIMD_NEON 1
+#define MSTR_SIMD_ENABLED 1
 #include <arm_neon.h>
+#else
+#define MSTR_SIMD_AVX2 0
+#define MSTR_SIMD_SSE2 0
+#define MSTR_SIMD_NEON 0
+#define MSTR_SIMD_ENABLED 0
 #endif
-#endif
+
+/* Bypass SIMD/SWAR prologues for SSO-sized inputs (<= 22 bytes). */
+#define MSTR_SIMD_MIN_LEN (MSTR_SSO_MAX + 1u)
 
 #if defined(__unix__) || defined(__APPLE__)
 #include <pthread.h>
@@ -514,6 +541,214 @@ mstr mstr_promote_(mstr_scope_t *s, mstr v, const char *file, int line)
     return mstr_make_long_(MSTR_REGION, dest, n, t->depth, t->frames[t->depth].serial);
 }
 
+/* SIMD / SWAR portable infrastructure
+ *
+ * Safety invariants (enforced across all paths):
+ *   1. Never read beyond p + len.
+ *   2. Never assume MSTR_VIEW memory is padded or NUL-terminated.
+ *   3. Bypass SIMD/SWAR prologues for SSO-sized inputs (len <= MSTR_SSO_MAX).
+ *   4. Use memcpy for all potentially unaligned SWAR loads.
+ *   5. Always handle remaining bytes with a safe scalar tail.
+ */
+
+typedef char iter_size_fits_[(sizeof(size_t) <= 8) ? 1 : -1];
+
+/* --- Portable scalar references --- */
+
+static inline unsigned simd_ctz64_scalar_(uint64_t m)
+{
+    static const unsigned debruijn[64] = {
+        0,  1,  48, 2,  57, 49, 28, 3,  61, 58, 50, 42, 38, 29, 17, 4,
+        62, 55, 59, 36, 53, 51, 43, 22, 45, 39, 33, 30, 24, 18, 12, 5,
+        63, 47, 56, 27, 60, 41, 37, 16, 54, 35, 52, 21, 44, 32, 23, 11,
+        46, 26, 40, 15, 34, 20, 31, 10, 25, 14, 19, 9,  13, 8,  7,  6
+    };
+    return debruijn[((m & ((uint64_t)0 - m)) * 0x03f79d71b4cb0a89ull) >> 58];
+}
+
+static inline unsigned simd_popcount64_scalar_(uint64_t m)
+{
+    m -= (m >> 1) & 0x5555555555555555ull;
+    m = (m & 0x3333333333333333ull) + ((m >> 2) & 0x3333333333333333ull);
+    m = (m + (m >> 4)) & 0x0f0f0f0f0f0f0f0full;
+    return (unsigned)((m * 0x0101010101010101ull) >> 56);
+}
+
+static inline uint64_t simd_mask64_scalar_(const char *p, unsigned char ch)
+{
+    uint64_t mask = 0;
+    unsigned i;
+    for (i = 0; i < 64u; i++) {
+        if ((unsigned char)p[i] == ch) mask |= (uint64_t)1u << i;
+    }
+    return mask;
+}
+
+static inline size_t simd_find_byte_scalar_(const char *p, size_t len, unsigned char ch)
+{
+    size_t i;
+    for (i = 0; i < len; i++) {
+        if ((unsigned char)p[i] == ch) return i;
+    }
+    return MSTR_NPOS;
+}
+
+static inline size_t simd_count_byte_scalar_(const char *p, size_t len, unsigned char ch)
+{
+    size_t i, count = 0;
+    for (i = 0; i < len; i++) {
+        count += (unsigned char)p[i] == ch;
+    }
+    return count;
+}
+
+/* --- Bit helpers --- */
+
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(MSTR_NO_GNU_EXT)
+static inline unsigned iter_ctz64_(uint64_t m) { return (unsigned)__builtin_ctzll(m); }
+static inline unsigned iter_popcount64_(uint64_t m) { return (unsigned)__builtin_popcountll(m); }
+#elif defined(_MSC_VER) && defined(_M_X64)
+#include <intrin.h>
+static inline unsigned iter_ctz64_(uint64_t m)
+{
+    unsigned long idx = 0;
+    _BitScanForward64(&idx, m);
+    return (unsigned)idx;
+}
+static inline unsigned iter_popcount64_(uint64_t m) { return simd_popcount64_scalar_(m); }
+#else
+static inline unsigned iter_ctz64_(uint64_t m) { return simd_ctz64_scalar_(m); }
+static inline unsigned iter_popcount64_(uint64_t m) { return simd_popcount64_scalar_(m); }
+#endif
+
+/* --- C99-compatible SWAR helpers (memcpy for unaligned loads) --- */
+
+static inline uint64_t swar_load64_(const char *p)
+{
+    uint64_t w;
+    memcpy(&w, p, sizeof w);
+    return w;
+}
+
+static inline uint64_t swar_splat64_(unsigned char ch)
+{
+    return 0x0101010101010101ull * (uint64_t)ch;
+}
+
+static inline uint64_t swar_has_zero64_(uint64_t w)
+{
+    return (w - 0x0101010101010101ull) & ~w & 0x8080808080808080ull;
+}
+
+static inline uint64_t swar_eq_mask64_(uint64_t w, unsigned char ch)
+{
+    return swar_has_zero64_(w ^ swar_splat64_(ch));
+}
+
+/* Precondition: len bytes starting at p are readable. Never reads beyond p + len. */
+static inline size_t swar_find_byte_(const char *p, size_t len, unsigned char ch)
+{
+#if MSTR_LITTLE_ENDIAN_
+    size_t i = 0;
+    if (len < MSTR_SIMD_MIN_LEN) return simd_find_byte_scalar_(p, len, ch);
+    while (len - i >= 8u) {
+        uint64_t m = swar_eq_mask64_(swar_load64_(p + i), ch);
+        if (m != 0) return i + (size_t)(iter_ctz64_(m) >> 3);
+        i += 8u;
+    }
+    for (; i < len; i++) {
+        if ((unsigned char)p[i] == ch) return i;
+    }
+    return MSTR_NPOS;
+#else
+    return simd_find_byte_scalar_(p, len, ch);
+#endif
+}
+
+/* --- SIMD 64-byte block mask --- */
+
+#if MSTR_SIMD_AVX2
+static inline uint64_t iter_mask64_(const char *p, unsigned char ch)
+{
+    __m256i vch = _mm256_set1_epi8((char)ch);
+    __m256i c0 = _mm256_loadu_si256((const __m256i *)(const void *)p);
+    __m256i c1 = _mm256_loadu_si256((const __m256i *)(const void *)(p + 32));
+    uint32_t m0 = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(c0, vch));
+    uint32_t m1 = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(c1, vch));
+    return (uint64_t)m0 | ((uint64_t)m1 << 32);
+}
+#elif MSTR_SIMD_SSE2
+static inline uint64_t iter_mask64_(const char *p, unsigned char ch)
+{
+    __m128i vch = _mm_set1_epi8((char)ch);
+    __m128i c0 = _mm_loadu_si128((const __m128i *)(const void *)p);
+    __m128i c1 = _mm_loadu_si128((const __m128i *)(const void *)(p + 16));
+    __m128i c2 = _mm_loadu_si128((const __m128i *)(const void *)(p + 32));
+    __m128i c3 = _mm_loadu_si128((const __m128i *)(const void *)(p + 48));
+    uint64_t m0 = (uint64_t)(unsigned)_mm_movemask_epi8(_mm_cmpeq_epi8(c0, vch));
+    uint64_t m1 = (uint64_t)(unsigned)_mm_movemask_epi8(_mm_cmpeq_epi8(c1, vch));
+    uint64_t m2 = (uint64_t)(unsigned)_mm_movemask_epi8(_mm_cmpeq_epi8(c2, vch));
+    uint64_t m3 = (uint64_t)(unsigned)_mm_movemask_epi8(_mm_cmpeq_epi8(c3, vch));
+    return m0 | (m1 << 16) | (m2 << 32) | (m3 << 48);
+}
+#elif MSTR_SIMD_NEON
+static inline uint64_t iter_mask64_(const char *p, unsigned char ch)
+{
+    static const uint8_t bit_mask_data[16] = {
+        0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80,
+        0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80
+    };
+    uint8x16_t vch = vdupq_n_u8(ch);
+    uint8x16_t bmask = vld1q_u8(bit_mask_data);
+    uint8x16_t e0 = vceqq_u8(vld1q_u8((const uint8_t *)p), vch);
+    uint8x16_t e1 = vceqq_u8(vld1q_u8((const uint8_t *)(p + 16)), vch);
+    uint8x16_t e2 = vceqq_u8(vld1q_u8((const uint8_t *)(p + 32)), vch);
+    uint8x16_t e3 = vceqq_u8(vld1q_u8((const uint8_t *)(p + 48)), vch);
+    uint8x16_t s0 = vpaddq_u8(vandq_u8(e0, bmask), vandq_u8(e1, bmask));
+    uint8x16_t s1 = vpaddq_u8(vandq_u8(e2, bmask), vandq_u8(e3, bmask));
+    uint8x16_t s2 = vpaddq_u8(s0, s1);
+    uint8x16_t s3 = vpaddq_u8(s2, s2);
+    return vgetq_lane_u64(vreinterpretq_u64_u8(s3), 0);
+}
+#else
+static inline uint64_t iter_mask64_(const char *p, unsigned char ch)
+{
+    return simd_mask64_scalar_(p, ch);
+}
+#endif
+
+/* --- Dispatched byte scan / count with SSO bypass and safe scalar tail --- */
+
+static inline size_t simd_find_byte_(const char *p, size_t len, unsigned char ch)
+{
+    size_t i = 0;
+    if (len < MSTR_SIMD_MIN_LEN) return simd_find_byte_scalar_(p, len, ch);
+#if MSTR_SIMD_ENABLED
+    while (len - i >= 64u) {
+        uint64_t m = iter_mask64_(p + i, ch);
+        if (m != 0) return i + (size_t)iter_ctz64_(m);
+        i += 64u;
+    }
+#endif
+    {
+        size_t tail = swar_find_byte_(p + i, len - i, ch);
+        return tail == MSTR_NPOS ? MSTR_NPOS : i + tail;
+    }
+}
+
+static inline size_t simd_count_byte_(const char *p, size_t len, unsigned char ch)
+{
+    size_t i = 0, count = 0;
+    if (len < MSTR_SIMD_MIN_LEN) return simd_count_byte_scalar_(p, len, ch);
+#if MSTR_SIMD_ENABLED
+    while (len - i >= 64u) {
+        count += iter_popcount64_(iter_mask64_(p + i, ch));
+        i += 64u;
+    }
+#endif
+    return count + simd_count_byte_scalar_(p + i, len - i, ch);
+}
+
 /* Core operations  */
 /* Core of the Law of Small Results. Precondition: off + n <= len(s). */
 mstr mstr_sub_(const mstr *s, size_t off, size_t n)
@@ -663,14 +898,14 @@ static mstr replace_(mstr s, mstr from, mstr to, int all)
     mstr r;
     char *d;
     if (fl == 0) return s;
-    if (fl == 1) { /* single-byte pattern: plain loops beat a memchr+memcmp call per match */
-        char f = fp[0];
+    if (fl == 1) { /* single-byte pattern: scan with SIMD/SWAR/scalar dispatch */
+        unsigned char f = (unsigned char)fp[0];
         size_t k, first = 0;
         if (all) {
-            for (k = 0; k < sl; k++) count += sp[k] == f;
+            count = simd_count_byte_(sp, sl, f);
         } else {
-            const char *h = (const char *)memchr(sp, (unsigned char)f, sl);
-            if (h) { count = 1; first = (size_t)(h - sp); }
+            size_t hit = simd_find_byte_(sp, sl, f);
+            if (hit != MSTR_NPOS) { count = 1; first = hit; }
         }
         if (count == 0) return s;
         nl = add_(sl - count, mul_(count, tl));
@@ -682,12 +917,12 @@ static mstr replace_(mstr s, mstr from, mstr to, int all)
             return r;
         }
         if (tl == 1) {
-            char t = tp[0];
-            for (k = 0; k < sl; k++) d[k] = sp[k] == f ? t : sp[k];
+            char fc = (char)f, t = tp[0];
+            for (k = 0; k < sl; k++) d[k] = sp[k] == fc ? t : sp[k];
             return r;
         }
         for (k = 0; k < sl; k++) {
-            if (sp[k] == f) { if (tl) memcpy(d, tp, tl); d += tl; }
+            if ((unsigned char)sp[k] == f) { if (tl) memcpy(d, tp, tl); d += tl; }
             else *d++ = sp[k];
         }
         return r;
@@ -911,88 +1146,6 @@ mstr mstr_fmt(const char *fmt, ...)
 
 /* Iteration and split */
 
-
-typedef char iter_size_fits_[(sizeof(size_t) <= 8) ? 1 : -1];
-
-#if (defined(__GNUC__) || defined(__clang__)) && !defined(MSTR_NO_GNU_EXT)
-static inline unsigned iter_ctz64_(uint64_t m) { return (unsigned)__builtin_ctzll(m); }
-#elif defined(_MSC_VER) && defined(_M_X64)
-#include <intrin.h>
-static inline unsigned iter_ctz64_(uint64_t m)
-{
-    unsigned long idx = 0;
-    _BitScanForward64(&idx, m);
-    return (unsigned)idx;
-}
-#else
-static inline unsigned iter_ctz64_(uint64_t m)
-{
-    static const unsigned debruijn[64] = {
-        0,  1,  48, 2,  57, 49, 28, 3,  61, 58, 50, 42, 38, 29, 17, 4,
-        62, 55, 59, 36, 53, 51, 43, 22, 45, 39, 33, 30, 24, 18, 12, 5,
-        63, 47, 56, 27, 60, 41, 37, 16, 54, 35, 52, 21, 44, 32, 23, 11,
-        46, 26, 40, 15, 34, 20, 31, 10, 25, 14, 19, 9,  13, 8,  7,  6
-    };
-    return debruijn[((m & ((uint64_t)0 - m)) * 0x03f79d71b4cb0a89ull) >> 58];
-}
-#endif
-
-#if !defined(MSTR_NO_SIMD) && defined(__AVX2__)
-static inline uint64_t iter_mask64_(const char *p, unsigned char ch)
-{
-    __m256i vch = _mm256_set1_epi8((char)ch);
-    __m256i c0 = _mm256_loadu_si256((const __m256i *)(const void *)p);
-    __m256i c1 = _mm256_loadu_si256((const __m256i *)(const void *)(p + 32));
-    uint32_t m0 = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(c0, vch));
-    uint32_t m1 = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(c1, vch));
-    return (uint64_t)m0 | ((uint64_t)m1 << 32);
-}
-#elif !defined(MSTR_NO_SIMD) && (defined(__SSE2__) || (defined(_MSC_VER) && defined(_M_X64)))
-static inline uint64_t iter_mask64_(const char *p, unsigned char ch)
-{
-    __m128i vch = _mm_set1_epi8((char)ch);
-    __m128i c0 = _mm_loadu_si128((const __m128i *)(const void *)p);
-    __m128i c1 = _mm_loadu_si128((const __m128i *)(const void *)(p + 16));
-    __m128i c2 = _mm_loadu_si128((const __m128i *)(const void *)(p + 32));
-    __m128i c3 = _mm_loadu_si128((const __m128i *)(const void *)(p + 48));
-    uint64_t m0 = (uint64_t)(unsigned)_mm_movemask_epi8(_mm_cmpeq_epi8(c0, vch));
-    uint64_t m1 = (uint64_t)(unsigned)_mm_movemask_epi8(_mm_cmpeq_epi8(c1, vch));
-    uint64_t m2 = (uint64_t)(unsigned)_mm_movemask_epi8(_mm_cmpeq_epi8(c2, vch));
-    uint64_t m3 = (uint64_t)(unsigned)_mm_movemask_epi8(_mm_cmpeq_epi8(c3, vch));
-    return m0 | (m1 << 16) | (m2 << 32) | (m3 << 48);
-}
-#elif !defined(MSTR_NO_SIMD) && (defined(__aarch64__) || defined(_M_ARM64)) && \
-    (!defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
-static inline uint64_t iter_mask64_(const char *p, unsigned char ch)
-{
-    static const uint8_t bit_mask_data[16] = {
-        0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80,
-        0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80
-    };
-    uint8x16_t vch = vdupq_n_u8(ch);
-    uint8x16_t bmask = vld1q_u8(bit_mask_data);
-    uint8x16_t e0 = vceqq_u8(vld1q_u8((const uint8_t *)p), vch);
-    uint8x16_t e1 = vceqq_u8(vld1q_u8((const uint8_t *)(p + 16)), vch);
-    uint8x16_t e2 = vceqq_u8(vld1q_u8((const uint8_t *)(p + 32)), vch);
-    uint8x16_t e3 = vceqq_u8(vld1q_u8((const uint8_t *)(p + 48)), vch);
-    uint8x16_t s0 = vpaddq_u8(vandq_u8(e0, bmask), vandq_u8(e1, bmask));
-    uint8x16_t s1 = vpaddq_u8(vandq_u8(e2, bmask), vandq_u8(e3, bmask));
-    uint8x16_t s2 = vpaddq_u8(s0, s1);
-    uint8x16_t s3 = vpaddq_u8(s2, s2);
-    return vgetq_lane_u64(vreinterpretq_u64_u8(s3), 0);
-}
-#else
-static inline uint64_t iter_mask64_(const char *p, unsigned char ch)
-{
-    uint64_t mask = 0;
-    unsigned i;
-    for (i = 0; i < 64u; i++) {
-        if ((unsigned char)p[i] == ch) mask |= (uint64_t)1u << i;
-    }
-    return mask;
-}
-#endif
-
 static inline size_t iter_raw_len_(const mstr *s)
 {
     size_t n;
@@ -1095,15 +1248,17 @@ int mstr_iter_next_(mstr *tok, mstr *it)
     if (it[2].b[3] == 1) {
         unsigned char ch = it[2].b[4];
         size_t scan = pos;
-        while (n - scan >= 64u) {
-            uint64_t m = iter_mask64_(p + scan, ch);
-            if (m != 0) {
-                unsigned tz = iter_ctz64_(m);
-                m &= m - 1u;
-                iter_emit_match_(tok, it, p, pos, scan + tz, m, (unsigned char)(tz + 1u));
-                return 1;
+        if (n >= MSTR_SIMD_MIN_LEN) {
+            while (n - scan >= 64u) {
+                uint64_t m = iter_mask64_(p + scan, ch);
+                if (m != 0) {
+                    unsigned tz = iter_ctz64_(m);
+                    m &= m - 1u;
+                    iter_emit_match_(tok, it, p, pos, scan + tz, m, (unsigned char)(tz + 1u));
+                    return 1;
+                }
+                scan += 64u;
             }
-            scan += 64u;
         }
         for (; scan < n; scan++) {
             if ((unsigned char)p[scan] == ch) {
@@ -1164,15 +1319,17 @@ mstr *mstr_split(mstr s, mstr delim, size_t *count)
     if (dl == 1) {
         unsigned char ch = (unsigned char)iter_raw_ptr_(&delim)[0];
         size_t scan = 0;
-        while (n - scan >= 64u) {
-            uint64_t m = iter_mask64_(p + scan, ch);
-            while (m != 0) {
-                unsigned tz = iter_ctz64_(m);
-                m &= m - 1u;
-                if (k == cap) offs = split_grow_(offs, &cap, stack_offs);
-                offs[k++] = scan + tz;
+        if (n >= MSTR_SIMD_MIN_LEN) {
+            while (n - scan >= 64u) {
+                uint64_t m = iter_mask64_(p + scan, ch);
+                while (m != 0) {
+                    unsigned tz = iter_ctz64_(m);
+                    m &= m - 1u;
+                    if (k == cap) offs = split_grow_(offs, &cap, stack_offs);
+                    offs[k++] = scan + tz;
+                }
+                scan += 64u;
             }
-            scan += 64u;
         }
         for (; scan < n; scan++) {
             if ((unsigned char)p[scan] == ch) {
@@ -1537,3 +1694,21 @@ const char *mstr_cstr_p(const mstr *s)
     memcpy(d, p, n);
     return d;
 }
+
+#ifdef MSTR_TEST_SIMD
+/* Internal hooks used only by tests/test_simd.c to verify optimized paths
+ * against portable scalar references. Never compiled into libmstr.a. */
+int mstr_test_simd_enabled_(void) { return MSTR_SIMD_ENABLED; }
+int mstr_test_little_endian_(void) { return MSTR_LITTLE_ENDIAN_; }
+unsigned mstr_test_ctz64_(uint64_t m) { return iter_ctz64_(m); }
+unsigned mstr_test_ctz64_scalar_(uint64_t m) { return simd_ctz64_scalar_(m); }
+unsigned mstr_test_popcount64_(uint64_t m) { return iter_popcount64_(m); }
+unsigned mstr_test_popcount64_scalar_(uint64_t m) { return simd_popcount64_scalar_(m); }
+uint64_t mstr_test_mask64_(const char *p, unsigned char ch) { return iter_mask64_(p, ch); }
+uint64_t mstr_test_mask64_scalar_(const char *p, unsigned char ch) { return simd_mask64_scalar_(p, ch); }
+size_t mstr_test_swar_find_byte_(const char *p, size_t len, unsigned char ch) { return swar_find_byte_(p, len, ch); }
+size_t mstr_test_simd_find_byte_(const char *p, size_t len, unsigned char ch) { return simd_find_byte_(p, len, ch); }
+size_t mstr_test_find_byte_scalar_(const char *p, size_t len, unsigned char ch) { return simd_find_byte_scalar_(p, len, ch); }
+size_t mstr_test_simd_count_byte_(const char *p, size_t len, unsigned char ch) { return simd_count_byte_(p, len, ch); }
+size_t mstr_test_count_byte_scalar_(const char *p, size_t len, unsigned char ch) { return simd_count_byte_scalar_(p, len, ch); }
+#endif

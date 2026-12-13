@@ -246,6 +246,7 @@ int main()
 cmake -S . -B build -DMSTR_SANITIZE=ON && cmake --build build && ctest --test-dir build   # ASan+UBSan
 cmake -S . -B build -DMSTR_CHECKED=ON ...        # checked mode
 cmake -S . -B build -DMSTR_TSAN=ON ...           # ThreadSanitizer
+cmake -S . -B build -DMSTR_NO_SIMD=ON ...        # portable SWAR/scalar paths (no SIMD intrinsics)
 cmake -S . -B build -DMSTR_FUZZ=ON -DCMAKE_C_COMPILER=clang ...   # libFuzzer harnesses
 cmake -S . -B build -DMSTR_BENCH=ON && cmake --build build --target bench && build/bench
 ```

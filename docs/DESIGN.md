@@ -225,3 +225,29 @@ LONG   [ ptr:8 ][ len:8 ][ depth:2 | serial:5 ][ tag ]
 * `mstr_each` allocated 0 bytes (asserted), but it is not faster than hand-written C; see
   `docs/BENCHMARKS.md`. The benchmark led to three fixes (single-byte `replace`, `memchr` for
   one-byte delimiters, size-bucketed SSO copy) and exposed unfair baselines in the harness itself.
+
+## Portable SIMD/SWAR infrastructure
+
+Single-byte scanning paths (`mstr_iter_next_`, `mstr_split`, and single-byte `replace_`) share a
+C99-compatible portability layer inside `src/mstr.c`.
+
+* **Optional backends:** compile-time detection selects `AVX2` → `SSE2` → `NEON` (little-endian
+  ARM64) → portable SWAR/scalar. SIMD is never mandatory; defining `-DMSTR_NO_SIMD` (or passing
+  `-DMSTR_NO_SIMD=ON` to CMake) forces the portable SWAR/scalar paths.
+* **Portable scalar references:** every optimized helper (`iter_ctz64_`, `iter_popcount64_`,
+  `iter_mask64_`, `simd_find_byte_`, `simd_count_byte_`) has a matching scalar reference
+  (`simd_*_scalar_`) in `src/mstr.c`.
+* **SWAR helpers:** 8-byte word helpers (`swar_load64_`, `swar_splat64_`, `swar_has_zero64_`,
+  `swar_eq_mask64_`, `swar_find_byte_`) use `memcpy` for potentially unaligned loads and avoid
+  unsigned unary minus for MSVC `/W4` and `-std=c99 -pedantic -Wconversion -Werror` compatibility.
+* **Safety invariants:**
+  1. Never read beyond `p + len`.
+  2. Never assume `MSTR_VIEW` memory is padded or NUL-terminated.
+  3. Bypass SIMD/SWAR prologues for SSO-sized inputs (`len <= MSTR_SSO_MAX`, 22 bytes) via
+     `MSTR_SIMD_MIN_LEN`.
+  4. Always finish partial trailing bytes with a bounded scalar tail.
+* **Verification:** `tests/test_simd.c` compiles `src/mstr.c` with `-DMSTR_TEST_SIMD` (exposing
+  test-only hooks that are never compiled into `libmstr.a`) and runs as both `simd` and
+  `simd_scalar` (`-DMSTR_NO_SIMD`) in CTest. It checks optimized paths against scalar references
+  across unaligned offsets, short SSO inputs, block boundaries, SWAR carry/borrow byte values,
+  exact-size unpadded buffers, and unpadded `MSTR_VIEW` slices.
