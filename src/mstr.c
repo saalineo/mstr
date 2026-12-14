@@ -1664,6 +1664,14 @@ static const uint8_t u8_b2_high_[16] = {
 #endif
 
 #if MSTR_UTF8_AVX2
+static inline uint64_t u8_cont_mask64_avx2_(__m256i c0, __m256i c1)
+{
+    __m256i thr = _mm256_set1_epi8((char)0xC0u);
+    uint32_t m0 = (uint32_t)_mm256_movemask_epi8(_mm256_cmpgt_epi8(thr, c0));
+    uint32_t m1 = (uint32_t)_mm256_movemask_epi8(_mm256_cmpgt_epi8(thr, c1));
+    return (uint64_t)m0 | ((uint64_t)m1 << 32);
+}
+
 static inline __m256i u8_prev_avx2_(__m256i cur, __m256i prev, int k)
 {
     /* k is 1, 2, or 3 */
@@ -1757,6 +1765,16 @@ static int mstr_u8_valid_simd_(const char *p, size_t n)
     return 1;
 }
 #elif MSTR_UTF8_SSSE3
+static inline uint64_t u8_cont_mask64_ssse3_(__m128i c0, __m128i c1, __m128i c2, __m128i c3)
+{
+    __m128i thr = _mm_set1_epi8((char)0xC0u);
+    uint64_t m0 = (uint64_t)(unsigned)_mm_movemask_epi8(_mm_cmplt_epi8(c0, thr));
+    uint64_t m1 = (uint64_t)(unsigned)_mm_movemask_epi8(_mm_cmplt_epi8(c1, thr));
+    uint64_t m2 = (uint64_t)(unsigned)_mm_movemask_epi8(_mm_cmplt_epi8(c2, thr));
+    uint64_t m3 = (uint64_t)(unsigned)_mm_movemask_epi8(_mm_cmplt_epi8(c3, thr));
+    return m0 | (m1 << 16) | (m2 << 32) | (m3 << 48);
+}
+
 static inline __m128i u8_check_block_ssse3_(__m128i cur, __m128i prev,
                                             __m128i t1, __m128i t2, __m128i t3)
 {
@@ -1837,6 +1855,25 @@ static int mstr_u8_valid_simd_(const char *p, size_t n)
     return 1;
 }
 #elif MSTR_UTF8_NEON
+static inline uint64_t u8_cont_mask64_neon_(uint8x16_t c0, uint8x16_t c1, uint8x16_t c2, uint8x16_t c3)
+{
+    static const uint8_t bit_mask_data[16] = {
+        0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80,
+        0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80
+    };
+    int8x16_t thr = vdupq_n_s8(-64);
+    uint8x16_t bmask = vld1q_u8(bit_mask_data);
+    uint8x16_t e0 = vcltq_s8(vreinterpretq_s8_u8(c0), thr);
+    uint8x16_t e1 = vcltq_s8(vreinterpretq_s8_u8(c1), thr);
+    uint8x16_t e2 = vcltq_s8(vreinterpretq_s8_u8(c2), thr);
+    uint8x16_t e3 = vcltq_s8(vreinterpretq_s8_u8(c3), thr);
+    uint8x16_t s0 = vpaddq_u8(vandq_u8(e0, bmask), vandq_u8(e1, bmask));
+    uint8x16_t s1 = vpaddq_u8(vandq_u8(e2, bmask), vandq_u8(e3, bmask));
+    uint8x16_t s2 = vpaddq_u8(s0, s1);
+    uint8x16_t s3 = vpaddq_u8(s2, s2);
+    return vgetq_lane_u64(vreinterpretq_u64_u8(s3), 0);
+}
+
 static inline uint8x16_t u8_check_block_neon_(uint8x16_t cur, uint8x16_t prev,
                                               uint8x16_t t1, uint8x16_t t2, uint8x16_t t3)
 {
@@ -1949,16 +1986,234 @@ int mstr_u8_valid(mstr s)
     return mstr_u8_valid_bytes_(mstr_ptr(&s), mstr_len(s));
 }
 
-size_t mstr_u8_count(mstr s)
+static size_t mstr_u8_count_scalar_(const char *p, size_t n)
 {
-    size_t n = mstr_len(s), i = 0, adv, count = 0;
-    const char *p = mstr_ptr(&s);
+    size_t i = 0, adv, count = 0;
     while (i < n) {
         (void)mstr_u8_decode(p + i, n - i, &adv, 0);
         i += adv;
         count++;
     }
     return count;
+}
+
+static size_t mstr_u8_count_short_swar_(const char *p, size_t n)
+{
+    size_t i = 0;
+    while (n - i >= 16u) {
+        uint64_t lo = swar_load64_(p + i);
+        uint64_t hi = swar_load64_(p + i + 8u);
+        if (((lo | hi) & 0x8080808080808080ull) != 0) {
+            return i + mstr_u8_count_scalar_(p + i, n - i);
+        }
+        i += 16u;
+    }
+    if (n - i >= 8u) {
+        if ((swar_load64_(p + i) & 0x8080808080808080ull) != 0) {
+            return i + mstr_u8_count_scalar_(p + i, n - i);
+        }
+        i += 8u;
+    }
+    for (; i < n; i++) {
+        if ((unsigned char)p[i] >= 0x80u) {
+            return i + mstr_u8_count_scalar_(p + i, n - i);
+        }
+    }
+    return n;
+}
+
+#if MSTR_UTF8_AVX2
+static size_t mstr_u8_count_simd_(const char *p, size_t n)
+{
+    uint8_t b1h_dup[32], b1l_dup[32], b2h_dup[32];
+    __m256i prev = _mm256_setzero_si256();
+    __m256i err, t1, t2, t3;
+    size_t i = 0, cont = 0;
+
+    memcpy(b1h_dup, u8_b1_high_, 16u);
+    memcpy(b1h_dup + 16u, u8_b1_high_, 16u);
+    memcpy(b1l_dup, u8_b1_low_, 16u);
+    memcpy(b1l_dup + 16u, u8_b1_low_, 16u);
+    memcpy(b2h_dup, u8_b2_high_, 16u);
+    memcpy(b2h_dup + 16u, u8_b2_high_, 16u);
+    t1 = _mm256_loadu_si256((const __m256i *)(const void *)b1h_dup);
+    t2 = _mm256_loadu_si256((const __m256i *)(const void *)b1l_dup);
+    t3 = _mm256_loadu_si256((const __m256i *)(const void *)b2h_dup);
+
+    while (n - i >= 64u) {
+        __m256i c0 = _mm256_loadu_si256((const __m256i *)(const void *)(p + i));
+        __m256i c1 = _mm256_loadu_si256((const __m256i *)(const void *)(p + i + 32u));
+        __m256i hi = _mm256_or_si256(c0, c1);
+        if (_mm256_movemask_epi8(hi) == 0) {
+            if (u8_prev_incomplete_(p, i)) return mstr_u8_count_scalar_(p, n);
+            prev = c1;
+        } else {
+            err = _mm256_or_si256(u8_check_block_avx2_(c0, prev, t1, t2, t3),
+                                  u8_check_block_avx2_(c1, c0, t1, t2, t3));
+            if (!_mm256_testz_si256(err, err)) return mstr_u8_count_scalar_(p, n);
+            cont += (size_t)iter_popcount64_(u8_cont_mask64_avx2_(c0, c1));
+            prev = c1;
+        }
+        i += 64u;
+    }
+
+    if (i < n) {
+        unsigned char tail[64];
+        __m256i c0, c1;
+        memset(tail, 0, sizeof tail);
+        memcpy(tail, p + i, n - i);
+        c0 = _mm256_loadu_si256((const __m256i *)(const void *)tail);
+        c1 = _mm256_loadu_si256((const __m256i *)(const void *)(tail + 32u));
+        err = _mm256_or_si256(u8_check_block_avx2_(c0, prev, t1, t2, t3),
+                              u8_check_block_avx2_(c1, c0, t1, t2, t3));
+        if (!_mm256_testz_si256(err, err)) return mstr_u8_count_scalar_(p, n);
+        cont += (size_t)iter_popcount64_(u8_cont_mask64_avx2_(c0, c1));
+    } else if (u8_prev_incomplete_(p, n)) {
+        return mstr_u8_count_scalar_(p, n);
+    }
+    return n - cont;
+}
+#elif MSTR_UTF8_SSSE3
+static size_t mstr_u8_count_simd_(const char *p, size_t n)
+{
+    __m128i t1 = _mm_loadu_si128((const __m128i *)(const void *)u8_b1_high_);
+    __m128i t2 = _mm_loadu_si128((const __m128i *)(const void *)u8_b1_low_);
+    __m128i t3 = _mm_loadu_si128((const __m128i *)(const void *)u8_b2_high_);
+    __m128i prev = _mm_setzero_si128();
+    size_t i = 0, cont = 0;
+
+    while (n - i >= 64u) {
+        __m128i c0 = _mm_loadu_si128((const __m128i *)(const void *)(p + i));
+        __m128i c1 = _mm_loadu_si128((const __m128i *)(const void *)(p + i + 16u));
+        __m128i c2 = _mm_loadu_si128((const __m128i *)(const void *)(p + i + 32u));
+        __m128i c3 = _mm_loadu_si128((const __m128i *)(const void *)(p + i + 48u));
+        __m128i hi = _mm_or_si128(_mm_or_si128(c0, c1), _mm_or_si128(c2, c3));
+        if (_mm_movemask_epi8(hi) == 0) {
+            if (u8_prev_incomplete_(p, i)) return mstr_u8_count_scalar_(p, n);
+            prev = c3;
+        } else {
+            __m128i e = _mm_or_si128(
+                _mm_or_si128(u8_check_block_ssse3_(c0, prev, t1, t2, t3),
+                             u8_check_block_ssse3_(c1, c0, t1, t2, t3)),
+                _mm_or_si128(u8_check_block_ssse3_(c2, c1, t1, t2, t3),
+                             u8_check_block_ssse3_(c3, c2, t1, t2, t3)));
+            if (_mm_movemask_epi8(_mm_cmpeq_epi8(e, _mm_setzero_si128())) != 0xFFFF) {
+                return mstr_u8_count_scalar_(p, n);
+            }
+            cont += (size_t)iter_popcount64_(u8_cont_mask64_ssse3_(c0, c1, c2, c3));
+            prev = c3;
+        }
+        i += 64u;
+    }
+
+    if (i < n) {
+        unsigned char tail[64];
+        __m128i c0, c1, c2, c3, e;
+        memset(tail, 0, sizeof tail);
+        memcpy(tail, p + i, n - i);
+        c0 = _mm_loadu_si128((const __m128i *)(const void *)tail);
+        c1 = _mm_loadu_si128((const __m128i *)(const void *)(tail + 16u));
+        c2 = _mm_loadu_si128((const __m128i *)(const void *)(tail + 32u));
+        c3 = _mm_loadu_si128((const __m128i *)(const void *)(tail + 48u));
+        e = _mm_or_si128(
+            _mm_or_si128(u8_check_block_ssse3_(c0, prev, t1, t2, t3),
+                         u8_check_block_ssse3_(c1, c0, t1, t2, t3)),
+            _mm_or_si128(u8_check_block_ssse3_(c2, c1, t1, t2, t3),
+                         u8_check_block_ssse3_(c3, c2, t1, t2, t3)));
+        if (_mm_movemask_epi8(_mm_cmpeq_epi8(e, _mm_setzero_si128())) != 0xFFFF) {
+            return mstr_u8_count_scalar_(p, n);
+        }
+        cont += (size_t)iter_popcount64_(u8_cont_mask64_ssse3_(c0, c1, c2, c3));
+    } else if (u8_prev_incomplete_(p, n)) {
+        return mstr_u8_count_scalar_(p, n);
+    }
+    return n - cont;
+}
+#elif MSTR_UTF8_NEON
+static size_t mstr_u8_count_simd_(const char *p, size_t n)
+{
+    uint8x16_t t1 = vld1q_u8(u8_b1_high_);
+    uint8x16_t t2 = vld1q_u8(u8_b1_low_);
+    uint8x16_t t3 = vld1q_u8(u8_b2_high_);
+    uint8x16_t prev = vdupq_n_u8(0u);
+    size_t i = 0, cont = 0;
+
+    while (n - i >= 64u) {
+        uint8x16_t c0 = vld1q_u8((const uint8_t *)(p + i));
+        uint8x16_t c1 = vld1q_u8((const uint8_t *)(p + i + 16u));
+        uint8x16_t c2 = vld1q_u8((const uint8_t *)(p + i + 32u));
+        uint8x16_t c3 = vld1q_u8((const uint8_t *)(p + i + 48u));
+        uint8x16_t hi = vorrq_u8(vorrq_u8(c0, c1), vorrq_u8(c2, c3));
+        if (vmaxvq_u8(hi) < 0x80u) {
+            if (u8_prev_incomplete_(p, i)) return mstr_u8_count_scalar_(p, n);
+            prev = c3;
+        } else {
+            uint8x16_t e = vorrq_u8(
+                vorrq_u8(u8_check_block_neon_(c0, prev, t1, t2, t3),
+                         u8_check_block_neon_(c1, c0, t1, t2, t3)),
+                vorrq_u8(u8_check_block_neon_(c2, c1, t1, t2, t3),
+                         u8_check_block_neon_(c3, c2, t1, t2, t3)));
+            if (vmaxvq_u8(e) != 0) return mstr_u8_count_scalar_(p, n);
+            cont += (size_t)iter_popcount64_(u8_cont_mask64_neon_(c0, c1, c2, c3));
+            prev = c3;
+        }
+        i += 64u;
+    }
+
+    if (i < n) {
+        unsigned char tail[64];
+        uint8x16_t c0, c1, c2, c3, e;
+        memset(tail, 0, sizeof tail);
+        memcpy(tail, p + i, n - i);
+        c0 = vld1q_u8(tail);
+        c1 = vld1q_u8(tail + 16u);
+        c2 = vld1q_u8(tail + 32u);
+        c3 = vld1q_u8(tail + 48u);
+        e = vorrq_u8(
+            vorrq_u8(u8_check_block_neon_(c0, prev, t1, t2, t3),
+                     u8_check_block_neon_(c1, c0, t1, t2, t3)),
+            vorrq_u8(u8_check_block_neon_(c2, c1, t1, t2, t3),
+                     u8_check_block_neon_(c3, c2, t1, t2, t3)));
+        if (vmaxvq_u8(e) != 0) return mstr_u8_count_scalar_(p, n);
+        cont += (size_t)iter_popcount64_(u8_cont_mask64_neon_(c0, c1, c2, c3));
+    } else if (u8_prev_incomplete_(p, n)) {
+        return mstr_u8_count_scalar_(p, n);
+    }
+    return n - cont;
+}
+#elif MSTR_SIMD_SSE2
+static size_t mstr_u8_count_simd_(const char *p, size_t n)
+{
+    size_t i = 0;
+    while (n - i >= 64u) {
+        __m128i c0 = _mm_loadu_si128((const __m128i *)(const void *)(p + i));
+        __m128i c1 = _mm_loadu_si128((const __m128i *)(const void *)(p + i + 16u));
+        __m128i c2 = _mm_loadu_si128((const __m128i *)(const void *)(p + i + 32u));
+        __m128i c3 = _mm_loadu_si128((const __m128i *)(const void *)(p + i + 48u));
+        __m128i hi = _mm_or_si128(_mm_or_si128(c0, c1), _mm_or_si128(c2, c3));
+        if (_mm_movemask_epi8(hi) != 0) {
+            return i + mstr_u8_count_scalar_(p + i, n - i);
+        }
+        i += 64u;
+    }
+    return i + mstr_u8_count_short_swar_(p + i, n - i);
+}
+#else
+static size_t mstr_u8_count_simd_(const char *p, size_t n)
+{
+    return mstr_u8_count_short_swar_(p, n);
+}
+#endif
+
+static size_t mstr_u8_count_bytes_(const char *p, size_t n)
+{
+    if (n < 64u) return mstr_u8_count_short_swar_(p, n);
+    return mstr_u8_count_simd_(p, n);
+}
+
+size_t mstr_u8_count(mstr s)
+{
+    return mstr_u8_count_bytes_(mstr_ptr(&s), mstr_len(s));
 }
 
 mstr mstr_u8_from_cp(uint32_t cp)
@@ -2120,4 +2375,7 @@ size_t mstr_test_count_byte_scalar_(const char *p, size_t len, unsigned char ch)
 int mstr_test_u8_valid_scalar_(const char *p, size_t len) { return mstr_u8_valid_scalar_(p, len); }
 int mstr_test_u8_valid_short_swar_(const char *p, size_t len) { return mstr_u8_valid_short_swar_(p, len); }
 int mstr_test_u8_valid_bytes_(const char *p, size_t len) { return mstr_u8_valid_bytes_(p, len); }
+size_t mstr_test_u8_count_scalar_(const char *p, size_t len) { return mstr_u8_count_scalar_(p, len); }
+size_t mstr_test_u8_count_short_swar_(const char *p, size_t len) { return mstr_u8_count_short_swar_(p, len); }
+size_t mstr_test_u8_count_bytes_(const char *p, size_t len) { return mstr_u8_count_bytes_(p, len); }
 #endif

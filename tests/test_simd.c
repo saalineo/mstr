@@ -29,6 +29,9 @@ extern size_t mstr_test_count_byte_scalar_(const char *p, size_t len, unsigned c
 extern int mstr_test_u8_valid_scalar_(const char *p, size_t len);
 extern int mstr_test_u8_valid_short_swar_(const char *p, size_t len);
 extern int mstr_test_u8_valid_bytes_(const char *p, size_t len);
+extern size_t mstr_test_u8_count_scalar_(const char *p, size_t len);
+extern size_t mstr_test_u8_count_short_swar_(const char *p, size_t len);
+extern size_t mstr_test_u8_count_bytes_(const char *p, size_t len);
 
 static int g_run, g_fail;
 
@@ -431,6 +434,171 @@ static void test_utf8_validation(void)
     }
 }
 
+static void check_u8_count_both_(const char *p, size_t n, size_t expected_scalar)
+{
+    size_t sc = mstr_test_u8_count_scalar_(p, n);
+    CHECK(sc == expected_scalar);
+    CHECK(mstr_test_u8_count_short_swar_(p, n) == sc);
+    CHECK(mstr_test_u8_count_bytes_(p, n) == sc);
+    mstr_scope {
+        mstr s = mstr_from_n(p, n);
+        CHECK(mstr_u8_count(s) == sc);
+    }
+}
+
+static void test_u8_count(void)
+{
+    static const struct { const char *s; size_t n; size_t expected; } cases[] = {
+        { "", 0, 0 },
+        { "a", 1, 1 },
+        { "hello world", 11, 11 },
+        { "\xC2\x80", 2, 1 },
+        { "\xE0\xA0\x80", 3, 1 },
+        { "\xF0\x90\x80\x80", 4, 1 },
+        /* Maximal-subpart U+FFFD semantics on malformed sequences */
+        { "\xE0\x80\x80", 3, 3 },         /* E0, 80, 80 -> 3 replacement units */
+        { "\xE0\x9F\xBF", 3, 3 },
+        { "\xC0\x80", 2, 2 },
+        { "\xC1\xBF", 2, 2 },
+        { "\xF0\x80\x80\x80", 4, 4 },
+        { "\xF0\x8F\xBF\xBF", 4, 4 },
+        { "\xED\xA0\x80", 3, 3 },         /* surrogate */
+        { "\xED\xBF\xBF", 3, 3 },
+        { "\xF4\x90\x80\x80", 4, 4 },     /* > U+10FFFF */
+        { "\xF5\x80\x80\x80", 4, 4 },
+        { "\xFF", 1, 1 },
+        { "\xC2", 1, 1 },                 /* truncated 2-byte -> 1 unit */
+        { "\xE2\x82", 2, 1 },             /* truncated 3-byte (maximal subpart) -> 1 unit */
+        { "\xF0\x9F\x98", 3, 1 },         /* truncated 4-byte (maximal subpart) -> 1 unit */
+        { "\x80", 1, 1 },
+        { "\x80\x80\x80\x80", 4, 4 },
+        { "\xC2\x41", 2, 2 },             /* C2, 'A' -> 2 units */
+        { "\xE2\x28\xA1", 3, 3 },
+        { "\xE2\x82\x28", 3, 2 },         /* E2 82 (1 unit), '(' (1 unit) -> 2 units */
+        { "\xF0\x90\x80\x41", 4, 2 },     /* F0 90 80 (1 unit), 'A' (1 unit) -> 2 units */
+        { "\xF0\x28\x8C\x28", 4, 4 },
+        { "\xC2\x80\x80", 3, 2 },
+        { "\xE2\x82\xAC\x80", 4, 2 },
+        { "\xF0\x9F\x98\x80\x80", 5, 2 }
+    };
+    size_t i, off, len;
+    char buf[256];
+    uint32_t rng = 0x87654321u;
+
+    /* Unit cases */
+    for (i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        check_u8_count_both_(cases[i].s, cases[i].n, cases[i].expected);
+    }
+
+    /* E0 80 80 embedded across >64-byte ASCII-heavy buffer at various offsets */
+    for (off = 0; off <= 80u; off++) {
+        memset(buf, 'A', 128u);
+        memcpy(buf + off, "\xE0\x80\x80", 3u);
+        check_u8_count_both_(buf, 128u, 128u); /* 125 ASCII + 3 replacement units */
+    }
+
+    /* ASCII sweep across short/SSO, SWAR, 64-byte SIMD, and tail boundaries */
+    memset(buf, 'A', sizeof buf);
+    for (len = 0; len <= 192u; len++) {
+        check_u8_count_both_(buf, len, len);
+    }
+
+    /* Unaligned ASCII + sparse multibyte */
+    for (off = 0; off < 16u; off++) {
+        memset(buf, 'x', sizeof buf);
+        memcpy(buf + off + 61u, "\xE2\x82\xAC", 3u);
+        check_u8_count_both_(buf + off, 130u, 128u);
+    }
+
+    /* Valid and corrupted multibyte sequences straddling 64-byte block boundaries */
+    for (off = 60u; off <= 66u; off++) {
+        static const struct { const char *seq; size_t len; } seqs[] = {
+            { "\xC3\xA9", 2 },
+            { "\xE2\x82\xAC", 3 },
+            { "\xF0\x9F\x98\x80", 4 }
+        };
+        size_t si;
+        for (si = 0; si < sizeof seqs / sizeof seqs[0]; si++) {
+            memset(buf, 'x', 128u);
+            memcpy(buf + off, seqs[si].seq, seqs[si].len);
+            check_u8_count_both_(buf, 128u, 128u - (seqs[si].len - 1u));
+
+            if (seqs[si].len > 1u) {
+                size_t k;
+                for (k = 1u; k < seqs[si].len; k++) {
+                    size_t total = 64u;
+                    char *exact = (char *)malloc(total);
+                    CHECK(exact != NULL);
+                    if (exact) {
+                        memset(exact, 'x', total);
+                        memcpy(exact + (total - k), seqs[si].seq, k);
+                        check_u8_count_both_(exact, total, (total - k) + 1u);
+                        free(exact);
+                    }
+                }
+            }
+        }
+    }
+
+    /* Differential fuzz: ASCII-heavy, random valid multibyte UTF-8, and arbitrary bytes */
+    for (i = 0; i < 1500u; i++) {
+        size_t n = (size_t)(u8_rng_(&rng) % 257u);
+        size_t pos = 0;
+        int mode = (int)(u8_rng_(&rng) % 3u);
+        while (pos < n) {
+            uint32_t r = u8_rng_(&rng);
+            if (mode == 0 && (r % 16u) != 0u) {
+                buf[pos++] = (char)(r & 0x7Fu);
+            } else if (mode == 1) {
+                size_t rem = n - pos;
+                unsigned kind = r % 4u;
+                if (kind == 0 || rem == 1u) {
+                    buf[pos++] = (char)(r & 0x7Fu);
+                } else if (kind == 1 || rem == 2u) {
+                    buf[pos++] = (char)(0xC2u + (r % 30u));
+                    buf[pos++] = (char)(0x80u + ((r >> 8) & 0x3Fu));
+                } else if (kind == 2 || rem == 3u) {
+                    buf[pos++] = (char)0xE2u;
+                    buf[pos++] = (char)(0x80u + ((r >> 8) & 0x3Fu));
+                    buf[pos++] = (char)(0x80u + ((r >> 16) & 0x3Fu));
+                } else {
+                    buf[pos++] = (char)0xF0u;
+                    buf[pos++] = (char)(0x90u + ((r >> 8) % 0x30u));
+                    buf[pos++] = (char)(0x80u + ((r >> 16) & 0x3Fu));
+                    buf[pos++] = (char)(0x80u + ((r >> 24) & 0x3Fu));
+                }
+            } else {
+                buf[pos++] = (char)(r & 0xFFu);
+            }
+        }
+        {
+            size_t sc = mstr_test_u8_count_scalar_(buf, n);
+            CHECK(mstr_test_u8_count_short_swar_(buf, n) == sc);
+            CHECK(mstr_test_u8_count_bytes_(buf, n) == sc);
+            mstr_scope {
+                mstr s = mstr_from_n(buf, n);
+                CHECK(mstr_u8_count(s) == sc);
+            }
+        }
+    }
+
+    /* Differential test: all 2-byte pairs (b0, b1) at offset 63 (straddling 64B boundary) */
+    {
+        unsigned b0, b1;
+        memset(buf, 'a', 68u);
+        for (b0 = 0; b0 < 256u; b0++) {
+            buf[63] = (char)(unsigned char)b0;
+            for (b1 = 0; b1 < 256u; b1++) {
+                size_t sc;
+                buf[64] = (char)(unsigned char)b1;
+                sc = mstr_test_u8_count_scalar_(buf, 68u);
+                CHECK(mstr_test_u8_count_short_swar_(buf, 68u) == sc);
+                CHECK(mstr_test_u8_count_bytes_(buf, 68u) == sc);
+            }
+        }
+    }
+}
+
 int main(void)
 {
     test_bit_helpers();
@@ -438,6 +606,7 @@ int main(void)
     test_find_and_count_short_unaligned_and_exact();
     test_public_apis_sso_and_unpadded_views();
     test_utf8_validation();
+    test_u8_count();
     printf("simd_enabled=%d little_endian=%d: %d checks, %d failed\n",
            mstr_test_simd_enabled_(), mstr_test_little_endian_(), g_run, g_fail);
     return g_fail != 0;
