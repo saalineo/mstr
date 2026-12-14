@@ -32,6 +32,10 @@ extern int mstr_test_u8_valid_bytes_(const char *p, size_t len);
 extern size_t mstr_test_u8_count_scalar_(const char *p, size_t len);
 extern size_t mstr_test_u8_count_short_swar_(const char *p, size_t len);
 extern size_t mstr_test_u8_count_bytes_(const char *p, size_t len);
+extern int mstr_test_u8_slice_bounds_scalar_(const char *p, size_t len, size_t begin, size_t end,
+                                             size_t *bb, size_t *be);
+extern int mstr_test_u8_slice_bounds_(const char *p, size_t len, size_t begin, size_t end,
+                                      size_t *bb, size_t *be);
 
 static int g_run, g_fail;
 
@@ -599,6 +603,150 @@ static void test_u8_count(void)
     }
 }
 
+static void test_u8_slice(void)
+{
+    char buf[256];
+    uint32_t rng = 0x9E3779B9u;
+    size_t len, i;
+
+    /* Empty slices and empty input */
+    {
+        size_t bb = 999u, be = 999u;
+        CHECK(mstr_test_u8_slice_bounds_("", 0u, 0u, 0u, &bb, &be) == 1 && bb == 0u && be == 0u);
+        CHECK(mstr_test_u8_slice_bounds_("", 0u, 0u, 1u, &bb, &be) == 0);
+        CHECK(mstr_test_u8_slice_bounds_("", 0u, 1u, 1u, &bb, &be) == 0);
+        mstr_scope {
+            mstr empty = S("");
+            CHECK(mstr_is_empty(mstr_u8_slice(empty, 0u, 0u)));
+        }
+    }
+
+    /* Short ASCII, 64B exact, and >64B ASCII first/last/empty boundaries */
+    for (len = 0; len <= 135u; len++) {
+        for (i = 0; i < len; i++) buf[i] = (char)('a' + (int)(i % 26u));
+        mstr_scope {
+            mstr s = mstr_from_n(buf, len);
+            CHECK(mstr_is_empty(mstr_u8_slice(s, 0u, 0u)));
+            CHECK(mstr_is_empty(mstr_u8_slice(s, len, len)));
+            if (len > 0u) {
+                CHECK(mstr_eq(mstr_u8_slice(s, 0u, 1u), mstr_from_n(buf, 1u)));
+                CHECK(mstr_eq(mstr_u8_slice(s, len - 1u, len), mstr_from_n(buf + len - 1u, 1u)));
+                CHECK(mstr_eq(mstr_u8_slice(s, 0u, len), s));
+            }
+            if (len >= 4u) {
+                CHECK(mstr_is_empty(mstr_u8_slice(s, len / 2u, len / 2u)));
+                CHECK(mstr_eq(mstr_u8_slice(s, 1u, len - 1u), mstr_from_n(buf + 1u, len - 2u)));
+            }
+        }
+    }
+
+    /* Multibyte boundary positions straddling 16B / 32B / 64B boundaries */
+    {
+        static const char *const units[4] = { "A", "\xC3\xA9", "\xE6\x97\xA5", "\xF0\x9F\x98\x80" };
+        static const size_t ulens[4] = { 1u, 2u, 3u, 4u };
+        size_t pos = 0, cp_count = 0;
+        for (i = 0; pos + 4u <= 140u; i++) {
+            size_t u = (i * 3u + 1u) & 3u;
+            memcpy(buf + pos, units[u], ulens[u]);
+            pos += ulens[u];
+            cp_count++;
+        }
+        mstr_scope {
+            mstr s = mstr_from_n(buf, pos);
+            size_t b, e;
+            CHECK(mstr_u8_count(s) == cp_count);
+            CHECK(mstr_eq(mstr_u8_slice(s, 0u, cp_count), s));
+            CHECK(mstr_eq(mstr_u8_slice(s, 0u, 1u), mstr_from_n(units[1], ulens[1])));
+            CHECK(mstr_is_empty(mstr_u8_slice(s, cp_count, cp_count)));
+            for (b = 0; b <= cp_count; b++) {
+                for (e = b; e <= cp_count; e++) {
+                    size_t sb = 0, se = 0, db = 0, de = 0;
+                    int sok = mstr_test_u8_slice_bounds_scalar_(buf, pos, b, e, &sb, &se);
+                    int dok = mstr_test_u8_slice_bounds_(buf, pos, b, e, &db, &de);
+                    CHECK(sok == 1 && dok == 1 && sb == db && se == de);
+                    if (b == 0u || e == cp_count || (e - b) <= 3u) {
+                        mstr sl = mstr_u8_slice(s, b, e);
+                        CHECK(mstr_len(sl) == se - sb);
+                        if (se > sb) CHECK(memcmp(mstr_ptr(&sl), buf + sb, se - sb) == 0);
+                    }
+                }
+            }
+            {
+                size_t bb = 0, be = 0;
+                CHECK(mstr_test_u8_slice_bounds_(buf, pos, cp_count, cp_count + 1u, &bb, &be) == 0);
+                CHECK(mstr_test_u8_slice_bounds_(buf, pos, cp_count + 1u, cp_count + 1u, &bb, &be) == 0);
+            }
+        }
+    }
+
+    /* Malformed UTF-8: overlong, surrogate, >U+10FFFF, lone continuation, truncated at 64B & EOF,
+     * plus invalid bytes after `end` (must stop at `end` without failing). */
+    {
+        static const unsigned char bad_cases[][10] = {
+            { 0xC0, 0x80, 'a', 0xED, 0xA0, 0x80, 'b', 0xF4, 0x90, 0x80 },
+            { 0x80, 0xBF, 0xF5, 0x80, 0x80, 0x80, 0xE0, 0x80, 0x80, 0xF0 },
+            { 'x', 0xE2, 0x82, 'y', 0xF0, 0x9F, 0x98, 'z', 0xC2, 'w' }
+        };
+        size_t c, prefix;
+        for (c = 0; c < sizeof bad_cases / sizeof bad_cases[0]; c++) {
+            for (prefix = 0; prefix <= 66u; prefix += 21u) {
+                size_t total = prefix + sizeof bad_cases[c];
+                size_t b, e, cnt;
+                memset(buf, 'q', prefix);
+                memcpy(buf + prefix, bad_cases[c], sizeof bad_cases[c]);
+                cnt = mstr_test_u8_count_scalar_(buf, total);
+                for (b = 0; b <= cnt + 1u; b++) {
+                    for (e = b; e <= cnt + 1u; e++) {
+                        size_t sb = 0, se = 0, db = 0, de = 0;
+                        int sok = mstr_test_u8_slice_bounds_scalar_(buf, total, b, e, &sb, &se);
+                        int dok = mstr_test_u8_slice_bounds_(buf, total, b, e, &db, &de);
+                        CHECK(sok == dok);
+                        if (sok) CHECK(sb == db && se == de);
+                    }
+                }
+            }
+        }
+    }
+
+    /* Differential fuzz-like sweep against scalar across lengths 0..140 */
+    for (len = 0; len <= 140u; len++) {
+        unsigned trial;
+        for (trial = 0; trial < 12u; trial++) {
+            size_t cnt, k;
+            for (i = 0; i < len; i++) {
+                uint32_t r = u8_rng_(&rng);
+                if (trial < 4u) buf[i] = (char)('a' + (int)(r % 26u));
+                else if (trial < 8u) {
+                    static const unsigned char valid_pool[] = {
+                        'a', 'Z', 0xC3, 0xA9, 0xE2, 0x82, 0xAC, 0xF0, 0x9F, 0x98, 0x80
+                    };
+                    buf[i] = (char)valid_pool[r % (sizeof valid_pool)];
+                } else {
+                    buf[i] = (char)(unsigned char)(r & 0xFFu);
+                }
+            }
+            cnt = mstr_test_u8_count_scalar_(buf, len);
+            for (k = 0; k < 10u; k++) {
+                size_t b = (size_t)(u8_rng_(&rng) % (uint32_t)(cnt + 3u));
+                size_t e = b + (size_t)(u8_rng_(&rng) % (uint32_t)(cnt + 3u - b));
+                size_t sb = 0, se = 0, db = 0, de = 0;
+                int sok = mstr_test_u8_slice_bounds_scalar_(buf, len, b, e, &sb, &se);
+                int dok = mstr_test_u8_slice_bounds_(buf, len, b, e, &db, &de);
+                CHECK(sok == dok);
+                if (sok) {
+                    CHECK(sb == db && se == de);
+                    mstr_scope {
+                        mstr s = mstr_from_n(buf, len);
+                        mstr sl = mstr_u8_slice(s, b, e);
+                        CHECK(mstr_len(sl) == se - sb);
+                        if (se > sb) CHECK(memcmp(mstr_ptr(&sl), buf + sb, se - sb) == 0);
+                    }
+                }
+            }
+        }
+    }
+}
+
 int main(void)
 {
     test_bit_helpers();
@@ -607,6 +755,7 @@ int main(void)
     test_public_apis_sso_and_unpadded_views();
     test_utf8_validation();
     test_u8_count();
+    test_u8_slice();
     printf("simd_enabled=%d little_endian=%d: %d checks, %d failed\n",
            mstr_test_simd_enabled_(), mstr_test_little_endian_(), g_run, g_fail);
     return g_fail != 0;

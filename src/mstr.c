@@ -653,6 +653,17 @@ static inline unsigned iter_popcount64_(uint64_t m) { return simd_popcount64_sca
 #endif
 #endif
 
+#if !defined(MSTR_NO_SIMD) && defined(__BMI__)
+#if !MSTR_SIMD_AVX2
+#include <immintrin.h>
+#endif
+static inline unsigned iter_tzcnt64_(uint64_t m) { return (unsigned)_tzcnt_u64(m); }
+static inline uint64_t iter_blsr64_(uint64_t m) { return (uint64_t)_blsr_u64(m); }
+#else
+static inline unsigned iter_tzcnt64_(uint64_t m) { return iter_ctz64_(m); }
+static inline uint64_t iter_blsr64_(uint64_t m) { return m & (m - 1u); }
+#endif
+
 /* --- C99-compatible SWAR helpers (memcpy for unaligned loads) --- */
 
 static inline uint64_t swar_load64_(const char *p)
@@ -2242,18 +2253,387 @@ uint32_t mstr_u8_cp(mstr ch)
     return mstr_u8_decode(mstr_ptr(&ch), mstr_len(ch), &adv, 0);
 }
 
-mstr mstr_u8_slice_(mstr s, size_t begin, size_t end, const char *file, int line)
+static int u8_slice_bounds_scalar_from_(const char *p, size_t n, size_t begin, size_t end,
+                                        size_t i, size_t k, size_t bb, int have_b,
+                                        size_t *out_bb, size_t *out_be)
 {
-    size_t n = mstr_len(s), i = 0, k = 0, bb = 0, be = 0, adv;
-    const char *p = mstr_ptr(&s);
-    if (begin > end) mstr_fail_(file, line, "mstr_u8_slice: range out of bounds (begin > end)");
+    size_t adv;
     for (;;) {
-        if (k == begin) bb = i;
-        if (k == end) { be = i; break; }
-        if (i >= n) mstr_fail_(file, line, "mstr_u8_slice: range out of bounds (past the last code point)");
+        if (!have_b && k == begin) { bb = i; have_b = 1; }
+        if (k == end) { *out_bb = bb; *out_be = i; return 1; }
+        if (i >= n) return 0;
         (void)mstr_u8_decode(p + i, n - i, &adv, 0);
         i += adv;
         k++;
+    }
+}
+
+static size_t u8_ascii_prefix_len_(const char *p, size_t n)
+{
+    size_t i = 0;
+    while (n - i >= 16u) {
+        uint64_t lo = swar_load64_(p + i);
+        uint64_t hi = swar_load64_(p + i + 8u);
+        if (((lo | hi) & 0x8080808080808080ull) != 0) break;
+        i += 16u;
+    }
+    if (n - i >= 8u) {
+        if ((swar_load64_(p + i) & 0x8080808080808080ull) == 0) i += 8u;
+    }
+    for (; i < n; i++) {
+        if ((unsigned char)p[i] >= 0x80u) break;
+    }
+    return i;
+}
+
+#if MSTR_UTF8_AVX2 || MSTR_UTF8_SSSE3 || MSTR_UTF8_NEON
+static inline size_t u8_prev_back_(const char *p, size_t i)
+{
+    if (i >= 1u && (unsigned char)p[i - 1u] >= 0xC0u) return 1u;
+    if (i >= 2u && (unsigned char)p[i - 2u] >= 0xE0u) return 2u;
+    if (i >= 3u && (unsigned char)p[i - 3u] >= 0xF0u) return 3u;
+    return 0u;
+}
+
+static inline int u8_locate_in_mask_(uint64_t leads, size_t base_i, size_t k,
+                                     size_t begin, size_t end,
+                                     size_t *bb, int *have_b, size_t *be)
+{
+    unsigned cps = iter_popcount64_(leads);
+    if (!*have_b && begin < k + cps) {
+        size_t rb = begin - k;
+        while (rb--) leads = iter_blsr64_(leads);
+        *bb = base_i + (size_t)iter_tzcnt64_(leads);
+        *have_b = 1;
+        if (end < k + cps) {
+            size_t re = end - begin;
+            while (re--) leads = iter_blsr64_(leads);
+            *be = base_i + (size_t)iter_tzcnt64_(leads);
+            return 1;
+        }
+        return 0;
+    }
+    if (end < k + cps) {
+        size_t re = end - k;
+        while (re--) leads = iter_blsr64_(leads);
+        *be = base_i + (size_t)iter_tzcnt64_(leads);
+        return 1;
+    }
+    return 0;
+}
+#endif
+
+#if MSTR_UTF8_AVX2
+static int u8_slice_bounds_simd_(const char *p, size_t n, size_t begin, size_t end,
+                                 size_t *out_bb, size_t *out_be)
+{
+    uint8_t b1h_dup[32], b1l_dup[32], b2h_dup[32];
+    __m256i prev = _mm256_setzero_si256();
+    __m256i err, t1, t2, t3;
+    size_t i = 0, k = 0, bb = 0;
+    int have_b = 0;
+
+    memcpy(b1h_dup, u8_b1_high_, 16u);
+    memcpy(b1h_dup + 16u, u8_b1_high_, 16u);
+    memcpy(b1l_dup, u8_b1_low_, 16u);
+    memcpy(b1l_dup + 16u, u8_b1_low_, 16u);
+    memcpy(b2h_dup, u8_b2_high_, 16u);
+    memcpy(b2h_dup + 16u, u8_b2_high_, 16u);
+    t1 = _mm256_loadu_si256((const __m256i *)(const void *)b1h_dup);
+    t2 = _mm256_loadu_si256((const __m256i *)(const void *)b1l_dup);
+    t3 = _mm256_loadu_si256((const __m256i *)(const void *)b2h_dup);
+
+    while (n - i >= 64u) {
+        __m256i c0 = _mm256_loadu_si256((const __m256i *)(const void *)(p + i));
+        __m256i c1 = _mm256_loadu_si256((const __m256i *)(const void *)(p + i + 32u));
+        __m256i hi = _mm256_or_si256(c0, c1);
+        uint64_t leads;
+        if (_mm256_movemask_epi8(hi) == 0) {
+            if (u8_prev_incomplete_(p, i)) {
+                size_t back = u8_prev_back_(p, i);
+                size_t i_start = i - back;
+                size_t k_start = k - (back > 0u ? 1u : 0u);
+                if (have_b && bb == i_start) have_b = 0;
+                return u8_slice_bounds_scalar_from_(p, n, begin, end, i_start, k_start,
+                                                    bb, have_b, out_bb, out_be);
+            }
+            leads = ~((uint64_t)0);
+        } else {
+            err = _mm256_or_si256(u8_check_block_avx2_(c0, prev, t1, t2, t3),
+                                  u8_check_block_avx2_(c1, c0, t1, t2, t3));
+            if (!_mm256_testz_si256(err, err)) {
+                size_t back = u8_prev_back_(p, i);
+                size_t i_start = i - back;
+                size_t k_start = k - (back > 0u ? 1u : 0u);
+                if (have_b && bb == i_start) have_b = 0;
+                return u8_slice_bounds_scalar_from_(p, n, begin, end, i_start, k_start,
+                                                    bb, have_b, out_bb, out_be);
+            }
+            leads = ~u8_cont_mask64_avx2_(c0, c1);
+        }
+        if (u8_locate_in_mask_(leads, i, k, begin, end, &bb, &have_b, out_be)) {
+            *out_bb = bb;
+            return 1;
+        }
+        k += (size_t)iter_popcount64_(leads);
+        prev = c1;
+        i += 64u;
+    }
+
+    if (i < n) {
+        size_t rem = n - i;
+        unsigned char tail[64];
+        __m256i c0, c1;
+        uint64_t leads;
+        memset(tail, 0, sizeof tail);
+        memcpy(tail, p + i, rem);
+        c0 = _mm256_loadu_si256((const __m256i *)(const void *)tail);
+        c1 = _mm256_loadu_si256((const __m256i *)(const void *)(tail + 32u));
+        err = _mm256_or_si256(u8_check_block_avx2_(c0, prev, t1, t2, t3),
+                              u8_check_block_avx2_(c1, c0, t1, t2, t3));
+        if (!_mm256_testz_si256(err, err)) {
+            size_t back = u8_prev_back_(p, i);
+            size_t i_start = i - back;
+            size_t k_start = k - (back > 0u ? 1u : 0u);
+            if (have_b && bb == i_start) have_b = 0;
+            return u8_slice_bounds_scalar_from_(p, n, begin, end, i_start, k_start,
+                                                bb, have_b, out_bb, out_be);
+        }
+        leads = (~u8_cont_mask64_avx2_(c0, c1)) & (((uint64_t)1u << rem) - 1u);
+        if (u8_locate_in_mask_(leads, i, k, begin, end, &bb, &have_b, out_be)) {
+            *out_bb = bb;
+            return 1;
+        }
+        k += (size_t)iter_popcount64_(leads);
+    }
+
+    if (!have_b) {
+        if (begin != k) return 0;
+        bb = n;
+    }
+    if (end != k) return 0;
+    *out_bb = bb;
+    *out_be = n;
+    return 1;
+}
+#elif MSTR_UTF8_SSSE3
+static int u8_slice_bounds_simd_(const char *p, size_t n, size_t begin, size_t end,
+                                 size_t *out_bb, size_t *out_be)
+{
+    __m128i t1 = _mm_loadu_si128((const __m128i *)(const void *)u8_b1_high_);
+    __m128i t2 = _mm_loadu_si128((const __m128i *)(const void *)u8_b1_low_);
+    __m128i t3 = _mm_loadu_si128((const __m128i *)(const void *)u8_b2_high_);
+    __m128i prev = _mm_setzero_si128();
+    size_t i = 0, k = 0, bb = 0;
+    int have_b = 0;
+
+    while (n - i >= 64u) {
+        __m128i c0 = _mm_loadu_si128((const __m128i *)(const void *)(p + i));
+        __m128i c1 = _mm_loadu_si128((const __m128i *)(const void *)(p + i + 16u));
+        __m128i c2 = _mm_loadu_si128((const __m128i *)(const void *)(p + i + 32u));
+        __m128i c3 = _mm_loadu_si128((const __m128i *)(const void *)(p + i + 48u));
+        __m128i hi = _mm_or_si128(_mm_or_si128(c0, c1), _mm_or_si128(c2, c3));
+        uint64_t leads;
+        if (_mm_movemask_epi8(hi) == 0) {
+            if (u8_prev_incomplete_(p, i)) {
+                size_t back = u8_prev_back_(p, i);
+                size_t i_start = i - back;
+                size_t k_start = k - (back > 0u ? 1u : 0u);
+                if (have_b && bb == i_start) have_b = 0;
+                return u8_slice_bounds_scalar_from_(p, n, begin, end, i_start, k_start,
+                                                    bb, have_b, out_bb, out_be);
+            }
+            leads = ~((uint64_t)0);
+        } else {
+            __m128i e = _mm_or_si128(
+                _mm_or_si128(u8_check_block_ssse3_(c0, prev, t1, t2, t3),
+                             u8_check_block_ssse3_(c1, c0, t1, t2, t3)),
+                _mm_or_si128(u8_check_block_ssse3_(c2, c1, t1, t2, t3),
+                             u8_check_block_ssse3_(c3, c2, t1, t2, t3)));
+            if (_mm_movemask_epi8(_mm_cmpeq_epi8(e, _mm_setzero_si128())) != 0xFFFF) {
+                size_t back = u8_prev_back_(p, i);
+                size_t i_start = i - back;
+                size_t k_start = k - (back > 0u ? 1u : 0u);
+                if (have_b && bb == i_start) have_b = 0;
+                return u8_slice_bounds_scalar_from_(p, n, begin, end, i_start, k_start,
+                                                    bb, have_b, out_bb, out_be);
+            }
+            leads = ~u8_cont_mask64_ssse3_(c0, c1, c2, c3);
+        }
+        if (u8_locate_in_mask_(leads, i, k, begin, end, &bb, &have_b, out_be)) {
+            *out_bb = bb;
+            return 1;
+        }
+        k += (size_t)iter_popcount64_(leads);
+        prev = c3;
+        i += 64u;
+    }
+
+    if (i < n) {
+        size_t rem = n - i;
+        unsigned char tail[64];
+        __m128i c0, c1, c2, c3, e;
+        uint64_t leads;
+        memset(tail, 0, sizeof tail);
+        memcpy(tail, p + i, rem);
+        c0 = _mm_loadu_si128((const __m128i *)(const void *)tail);
+        c1 = _mm_loadu_si128((const __m128i *)(const void *)(tail + 16u));
+        c2 = _mm_loadu_si128((const __m128i *)(const void *)(tail + 32u));
+        c3 = _mm_loadu_si128((const __m128i *)(const void *)(tail + 48u));
+        e = _mm_or_si128(
+            _mm_or_si128(u8_check_block_ssse3_(c0, prev, t1, t2, t3),
+                         u8_check_block_ssse3_(c1, c0, t1, t2, t3)),
+            _mm_or_si128(u8_check_block_ssse3_(c2, c1, t1, t2, t3),
+                         u8_check_block_ssse3_(c3, c2, t1, t2, t3)));
+        if (_mm_movemask_epi8(_mm_cmpeq_epi8(e, _mm_setzero_si128())) != 0xFFFF) {
+            size_t back = u8_prev_back_(p, i);
+            size_t i_start = i - back;
+            size_t k_start = k - (back > 0u ? 1u : 0u);
+            if (have_b && bb == i_start) have_b = 0;
+            return u8_slice_bounds_scalar_from_(p, n, begin, end, i_start, k_start,
+                                                bb, have_b, out_bb, out_be);
+        }
+        leads = (~u8_cont_mask64_ssse3_(c0, c1, c2, c3)) & (((uint64_t)1u << rem) - 1u);
+        if (u8_locate_in_mask_(leads, i, k, begin, end, &bb, &have_b, out_be)) {
+            *out_bb = bb;
+            return 1;
+        }
+        k += (size_t)iter_popcount64_(leads);
+    }
+
+    if (!have_b) {
+        if (begin != k) return 0;
+        bb = n;
+    }
+    if (end != k) return 0;
+    *out_bb = bb;
+    *out_be = n;
+    return 1;
+}
+#elif MSTR_UTF8_NEON
+static int u8_slice_bounds_simd_(const char *p, size_t n, size_t begin, size_t end,
+                                 size_t *out_bb, size_t *out_be)
+{
+    uint8x16_t t1 = vld1q_u8(u8_b1_high_);
+    uint8x16_t t2 = vld1q_u8(u8_b1_low_);
+    uint8x16_t t3 = vld1q_u8(u8_b2_high_);
+    uint8x16_t prev = vdupq_n_u8(0u);
+    size_t i = 0, k = 0, bb = 0;
+    int have_b = 0;
+
+    while (n - i >= 64u) {
+        uint8x16_t c0 = vld1q_u8((const uint8_t *)(p + i));
+        uint8x16_t c1 = vld1q_u8((const uint8_t *)(p + i + 16u));
+        uint8x16_t c2 = vld1q_u8((const uint8_t *)(p + i + 32u));
+        uint8x16_t c3 = vld1q_u8((const uint8_t *)(p + i + 48u));
+        uint8x16_t hi = vorrq_u8(vorrq_u8(c0, c1), vorrq_u8(c2, c3));
+        uint64_t leads;
+        if (vmaxvq_u8(hi) < 0x80u) {
+            if (u8_prev_incomplete_(p, i)) {
+                size_t back = u8_prev_back_(p, i);
+                size_t i_start = i - back;
+                size_t k_start = k - (back > 0u ? 1u : 0u);
+                if (have_b && bb == i_start) have_b = 0;
+                return u8_slice_bounds_scalar_from_(p, n, begin, end, i_start, k_start,
+                                                    bb, have_b, out_bb, out_be);
+            }
+            leads = ~((uint64_t)0);
+        } else {
+            uint8x16_t e = vorrq_u8(
+                vorrq_u8(u8_check_block_neon_(c0, prev, t1, t2, t3),
+                         u8_check_block_neon_(c1, c0, t1, t2, t3)),
+                vorrq_u8(u8_check_block_neon_(c2, c1, t1, t2, t3),
+                         u8_check_block_neon_(c3, c2, t1, t2, t3)));
+            if (vmaxvq_u8(e) != 0) {
+                size_t back = u8_prev_back_(p, i);
+                size_t i_start = i - back;
+                size_t k_start = k - (back > 0u ? 1u : 0u);
+                if (have_b && bb == i_start) have_b = 0;
+                return u8_slice_bounds_scalar_from_(p, n, begin, end, i_start, k_start,
+                                                    bb, have_b, out_bb, out_be);
+            }
+            leads = ~u8_cont_mask64_neon_(c0, c1, c2, c3);
+        }
+        if (u8_locate_in_mask_(leads, i, k, begin, end, &bb, &have_b, out_be)) {
+            *out_bb = bb;
+            return 1;
+        }
+        k += (size_t)iter_popcount64_(leads);
+        prev = c3;
+        i += 64u;
+    }
+
+    if (i < n) {
+        size_t rem = n - i;
+        unsigned char tail[64];
+        uint8x16_t c0, c1, c2, c3, e;
+        uint64_t leads;
+        memset(tail, 0, sizeof tail);
+        memcpy(tail, p + i, rem);
+        c0 = vld1q_u8(tail);
+        c1 = vld1q_u8(tail + 16u);
+        c2 = vld1q_u8(tail + 32u);
+        c3 = vld1q_u8(tail + 48u);
+        e = vorrq_u8(
+            vorrq_u8(u8_check_block_neon_(c0, prev, t1, t2, t3),
+                     u8_check_block_neon_(c1, c0, t1, t2, t3)),
+            vorrq_u8(u8_check_block_neon_(c2, c1, t1, t2, t3),
+                     u8_check_block_neon_(c3, c2, t1, t2, t3)));
+        if (vmaxvq_u8(e) != 0) {
+            size_t back = u8_prev_back_(p, i);
+            size_t i_start = i - back;
+            size_t k_start = k - (back > 0u ? 1u : 0u);
+            if (have_b && bb == i_start) have_b = 0;
+            return u8_slice_bounds_scalar_from_(p, n, begin, end, i_start, k_start,
+                                                bb, have_b, out_bb, out_be);
+        }
+        leads = (~u8_cont_mask64_neon_(c0, c1, c2, c3)) & (((uint64_t)1u << rem) - 1u);
+        if (u8_locate_in_mask_(leads, i, k, begin, end, &bb, &have_b, out_be)) {
+            *out_bb = bb;
+            return 1;
+        }
+        k += (size_t)iter_popcount64_(leads);
+    }
+
+    if (!have_b) {
+        if (begin != k) return 0;
+        bb = n;
+    }
+    if (end != k) return 0;
+    *out_bb = bb;
+    *out_be = n;
+    return 1;
+}
+#endif
+
+static int u8_slice_bounds_(const char *p, size_t n, size_t begin, size_t end,
+                            size_t *out_bb, size_t *out_be)
+{
+#if MSTR_UTF8_AVX2 || MSTR_UTF8_SSSE3 || MSTR_UTF8_NEON
+    if (n >= 64u) {
+        return u8_slice_bounds_simd_(p, n, begin, end, out_bb, out_be);
+    }
+#endif
+    {
+        size_t ascii = u8_ascii_prefix_len_(p, n);
+        if (end <= ascii) {
+            *out_bb = begin;
+            *out_be = end;
+            return 1;
+        }
+        if (ascii == n) return 0;
+        return u8_slice_bounds_scalar_from_(p, n, begin, end, ascii, ascii,
+                                            begin, begin <= ascii, out_bb, out_be);
+    }
+}
+
+mstr mstr_u8_slice_(mstr s, size_t begin, size_t end, const char *file, int line)
+{
+    size_t n = mstr_len(s), bb = 0, be = 0;
+    const char *p = mstr_ptr(&s);
+    if (begin > end) mstr_fail_(file, line, "mstr_u8_slice: range out of bounds (begin > end)");
+    if (!u8_slice_bounds_(p, n, begin, end, &bb, &be)) {
+        mstr_fail_(file, line, "mstr_u8_slice: range out of bounds (past the last code point)");
     }
     return mstr_sub_(&s, bb, be - bb);
 }
@@ -2378,4 +2758,14 @@ int mstr_test_u8_valid_bytes_(const char *p, size_t len) { return mstr_u8_valid_
 size_t mstr_test_u8_count_scalar_(const char *p, size_t len) { return mstr_u8_count_scalar_(p, len); }
 size_t mstr_test_u8_count_short_swar_(const char *p, size_t len) { return mstr_u8_count_short_swar_(p, len); }
 size_t mstr_test_u8_count_bytes_(const char *p, size_t len) { return mstr_u8_count_bytes_(p, len); }
+int mstr_test_u8_slice_bounds_scalar_(const char *p, size_t len, size_t begin, size_t end,
+                                      size_t *bb, size_t *be)
+{
+    return u8_slice_bounds_scalar_from_(p, len, begin, end, 0u, 0u, 0u, 0, bb, be);
+}
+int mstr_test_u8_slice_bounds_(const char *p, size_t len, size_t begin, size_t end,
+                               size_t *bb, size_t *be)
+{
+    return u8_slice_bounds_(p, len, begin, end, bb, be);
+}
 #endif
