@@ -629,6 +629,72 @@ static size_t w5_1k_new(long iters) { return w5_run_one_pass(g_w4_1k_csv, S(",")
 static size_t w5_5k_old(long iters) { return w5_run_two_pass(g_w5_5k_csv, S(","), iters); }
 static size_t w5_5k_new(long iters) { return w5_run_one_pass(g_w5_5k_csv, S(","), iters); }
 
+/* ================= W6: mstr_trim (short vs long whitespace runs) ================= */
+static char g_w6_no_ws[65];
+static char g_w6_short_ws[56];
+static char g_w6_long_ws[328];
+static char g_w6_all_ws[1025];
+static mstr g_w6_no_ws_m, g_w6_short_ws_m, g_w6_long_ws_m, g_w6_all_ws_m;
+
+static void build_w6(void)
+{
+    static const char ws[6] = { ' ', '\t', '\n', '\v', '\f', '\r' };
+    size_t i;
+    memset(g_w6_no_ws, 'x', 64);
+    g_w6_no_ws[64] = 0;
+    g_w6_no_ws_m = mstr_from(g_w6_no_ws);
+
+    for (i = 0; i < 4; i++) g_w6_short_ws[i] = ws[i];
+    memset(g_w6_short_ws + 4, 'x', 40);
+    for (i = 0; i < 4; i++) g_w6_short_ws[44 + i] = ws[i + 2];
+    g_w6_short_ws[48] = 0;
+    g_w6_short_ws_m = mstr_from(g_w6_short_ws);
+
+    for (i = 0; i < 128; i++) g_w6_long_ws[i] = ws[i % 6];
+    memset(g_w6_long_ws + 128, 'x', 64);
+    for (i = 0; i < 128; i++) g_w6_long_ws[192 + i] = ws[(i + 3) % 6];
+    g_w6_long_ws[320] = 0;
+    g_w6_long_ws_m = mstr_from(g_w6_long_ws);
+
+    for (i = 0; i < 1024; i++) g_w6_all_ws[i] = ws[i % 6];
+    g_w6_all_ws[1024] = 0;
+    g_w6_all_ws_m = mstr_from(g_w6_all_ws);
+}
+
+static size_t w6_scalar_trim(mstr s, long iters)
+{
+    const char *p = mstr_ptr(&s);
+    size_t n = mstr_len(s), acc = 0;
+    long i;
+    for (i = 0; i < iters; i++) {
+        size_t b = 0, e = n;
+        while (b < e && (p[b] == ' ' || (p[b] >= '\t' && p[b] <= '\r'))) b++;
+        while (e > b && (p[e - 1] == ' ' || (p[e - 1] >= '\t' && p[e - 1] <= '\r'))) e--;
+        acc += (e - b) + 1u;
+    }
+    return acc;
+}
+
+static size_t w6_mstr_trim(mstr s, long iters)
+{
+    size_t acc = 0;
+    long i;
+    for (i = 0; i < iters; i++) {
+        mstr t = mstr_trim(s);
+        acc += mstr_len(t) + 1u;
+    }
+    return acc;
+}
+
+static size_t w6_no_ws_scalar(long iters) { return w6_scalar_trim(g_w6_no_ws_m, iters); }
+static size_t w6_no_ws_simd(long iters) { return w6_mstr_trim(g_w6_no_ws_m, iters); }
+static size_t w6_short_scalar(long iters) { return w6_scalar_trim(g_w6_short_ws_m, iters); }
+static size_t w6_short_simd(long iters) { return w6_mstr_trim(g_w6_short_ws_m, iters); }
+static size_t w6_long_scalar(long iters) { return w6_scalar_trim(g_w6_long_ws_m, iters); }
+static size_t w6_long_simd(long iters) { return w6_mstr_trim(g_w6_long_ws_m, iters); }
+static size_t w6_all_scalar(long iters) { return w6_scalar_trim(g_w6_all_ws_m, iters); }
+static size_t w6_all_simd(long iters) { return w6_mstr_trim(g_w6_all_ws_m, iters); }
+
 /* ================= harness ================= */
 typedef size_t (*w1_fn)(const char *, char *, size_t);
 typedef size_t (*w2_fn)(const char *);
@@ -800,6 +866,24 @@ static void print_w5(const w3_row *rows, int n, int md)
     }
 }
 
+static void print_w6(const w3_row *rows, int n, int md)
+{
+    int i;
+    if (md) {
+        printf("\n### W6: mstr_trim (short vs long whitespace runs)\n\n"
+               "| workload | scalar (ns/op) | mstr_trim (ns/op) | speedup |\n|---|---:|---:|---:|\n");
+        for (i = 0; i < n; i++)
+            printf("| %s | %.1f | %.1f | %.2fx |\n", rows[i].name, rows[i].val_ns, rows[i].ptr_ns,
+                   rows[i].val_ns / rows[i].ptr_ns);
+    } else {
+        printf("\nW6: mstr_trim (short vs long whitespace runs)\n%-26s %12s %12s %10s\n",
+               "workload", "scalar ns", "mstr_trim ns", "speedup");
+        for (i = 0; i < n; i++)
+            printf("%-26s %12.1f %12.1f %9.2fx\n", rows[i].name, rows[i].val_ns, rows[i].ptr_ns,
+                   rows[i].val_ns / rows[i].ptr_ns);
+    }
+}
+
 static void print_rows(const char *title, const row *rows, int n, int md, int with_retained)
 {
     int i;
@@ -825,7 +909,7 @@ int main(int argc, char **argv)
     char ref[512], got[512];
     size_t rn, gn, i;
     row r1[6], r2[6];
-    w3_row r3[6], r4[7], r5[6];
+    w3_row r3[6], r4[7], r5[6], r6[4];
     w1_fn f1[6] = {w1_malloc_steps, w1_malloc_fused, w1_sds, w1_mstr_nested, w1_mstr_pipe, w1_mstr_fused};
     w2_fn f2[6] = {w2_mstr_each, w2_mstr_each_prebuilt, w2_mstr_split, w2_sds, w2_malloc_dup, w2_malloc_scan};
 
@@ -836,6 +920,7 @@ int main(int argc, char **argv)
     build_w3();
     build_w4();
     build_w5();
+    build_w6();
 
     /* all implementations must agree before anything is timed */
     rn = w1_malloc_fused(W1_IN, ref, sizeof ref);
@@ -883,5 +968,10 @@ int main(int argc, char **argv)
     r5[4] = run_w4("split: ~1.3KB CSV (120)", w5_1k_old, w5_1k_new);
     r5[5] = run_w4("split: ~5.5KB CSV (500)", w5_5k_old, w5_5k_new);
     print_w5(r5, 6, md);
+    r6[0] = run_w4("trim: 0 ws (O(1) edge)", w6_no_ws_scalar, w6_no_ws_simd);
+    r6[1] = run_w4("trim: short ws (4B+4B)", w6_short_scalar, w6_short_simd);
+    r6[2] = run_w4("trim: long ws (128B+128B)", w6_long_scalar, w6_long_simd);
+    r6[3] = run_w4("trim: all ws (1KB)", w6_all_scalar, w6_all_simd);
+    print_w6(r6, 4, md);
     return g_sink == 0;
 }

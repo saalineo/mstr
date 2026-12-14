@@ -36,6 +36,14 @@ extern int mstr_test_u8_slice_bounds_scalar_(const char *p, size_t len, size_t b
                                              size_t *bb, size_t *be);
 extern int mstr_test_u8_slice_bounds_(const char *p, size_t len, size_t begin, size_t end,
                                       size_t *bb, size_t *be);
+extern unsigned mstr_test_ctz32_(uint32_t m);
+extern unsigned mstr_test_ctz32_scalar_(uint32_t m);
+extern unsigned mstr_test_clz32_(uint32_t m);
+extern unsigned mstr_test_clz32_scalar_(uint32_t m);
+extern void mstr_test_trim_bounds_scalar_(const char *p, size_t len, int left, int right,
+                                          size_t *b, size_t *e);
+extern void mstr_test_trim_bounds_(const char *p, size_t len, int left, int right,
+                                   size_t *b, size_t *e);
 
 static int g_run, g_fail;
 
@@ -747,6 +755,102 @@ static void test_u8_slice(void)
     }
 }
 
+static void test_trim_simd(void)
+{
+    static const char ws_chars[6] = { ' ', '\t', '\n', '\v', '\f', '\r' };
+    char buf[300];
+    size_t len, off, i;
+    unsigned bit;
+
+    /* 32-bit ctz / clz differential check */
+    for (bit = 0; bit < 32u; bit++) {
+        uint32_t m = (uint32_t)1u << bit;
+        CHECK(mstr_test_ctz32_(m) == mstr_test_ctz32_scalar_(m));
+        CHECK(mstr_test_clz32_(m) == mstr_test_clz32_scalar_(m));
+    }
+
+    /* Empty string */
+    mstr_scope {
+        mstr empty = S("");
+        CHECK(mstr_is_empty(mstr_trim(empty)));
+        CHECK(mstr_is_empty(mstr_ltrim(empty)));
+        CHECK(mstr_is_empty(mstr_rtrim(empty)));
+    }
+
+    /* All six ASCII whitespace characters individually & mixed, plus nibble-colliding non-ws */
+    for (i = 0; i < 6u; i++) {
+        char w = ws_chars[i];
+        memset(buf, w, 90u);
+        memcpy(buf + 40u, "CORE", 4u);
+        mstr_scope {
+            mstr s = mstr_from_n(buf, 90u);
+            CHECK(mstr_eq(mstr_trim(s), S("CORE")));
+            CHECK(mstr_len(mstr_ltrim(s)) == 50u);
+            CHECK(mstr_len(mstr_rtrim(s)) == 44u);
+        }
+        /* All-whitespace of each char across lengths 0..130 */
+        for (len = 0; len <= 130u; len += (len < 16u ? 1u : 7u)) {
+            memset(buf, w, len);
+            mstr_scope {
+                mstr s = mstr_from_n(buf, len);
+                CHECK(mstr_is_empty(mstr_trim(s)));
+                CHECK(mstr_is_empty(mstr_ltrim(s)));
+                CHECK(mstr_is_empty(mstr_rtrim(s)));
+            }
+        }
+    }
+
+    /* Every byte value 0x00..0xFF repeated in a 64B buffer: only the 6 ASCII ws bytes trim */
+    for (i = 0; i < 256u; i++) {
+        unsigned char c = (unsigned char)i;
+        int expect_ws = (c == ' ' || c == '\t' || c == '\n' || c == '\v' || c == '\f' || c == '\r');
+        size_t b = 0, e = 0, sb = 0, se = 0;
+        memset(buf, (char)c, 64u);
+        mstr_test_trim_bounds_(buf, 64u, 1, 1, &b, &e);
+        mstr_test_trim_bounds_scalar_(buf, 64u, 1, 1, &sb, &se);
+        CHECK(b == sb && e == se);
+        CHECK(expect_ws ? (b == 64u && e == 64u) : (b == 0u && e == 64u));
+    }
+
+    /* Unpadded views with whitespace sentinels outside the view bounds */
+    for (off = 0; off < 16u; off++) {
+        for (len = 0; len <= 160u; len++) {
+            size_t b, e, sb, se;
+            /* Fill backing with spaces outside [off, off + len) so over-reads would fail */
+            memset(buf, ' ', sizeof buf);
+            for (i = 0; i < len; i++) {
+                buf[off + i] = ws_chars[i % 6u];
+            }
+            if (len >= 5u) {
+                buf[off] = 'X';
+                buf[off + len - 1u] = 'Y';
+            }
+            /* Test with non-ws edges (O(1) edge check), and with ws edges of varying lengths */
+            mstr_test_trim_bounds_(buf + off, len, 1, 1, &b, &e);
+            mstr_test_trim_bounds_scalar_(buf + off, len, 1, 1, &sb, &se);
+            CHECK(b == sb && e == se);
+
+            if (len >= 72u) {
+                /* 35 leading ws, core, 35 trailing ws inside an unpadded MSTR_VIEW */
+                memset(buf + off, ' ', 35u);
+                buf[off + 35u] = 'A';
+                buf[off + len - 36u] = 'Z';
+                memset(buf + off + len - 35u, '\t', 35u);
+                mstr_scope {
+                    mstr backing = mstr_from_n(buf, sizeof buf);
+                    mstr view = mstr_slice(backing, off, off + len);
+                    mstr t = mstr_trim(view);
+                    mstr lt = mstr_ltrim(view);
+                    mstr rt = mstr_rtrim(view);
+                    CHECK(mstr_len(t) == len - 70u);
+                    CHECK(mstr_len(lt) == len - 35u);
+                    CHECK(mstr_len(rt) == len - 35u);
+                }
+            }
+        }
+    }
+}
+
 int main(void)
 {
     test_bit_helpers();
@@ -756,6 +860,7 @@ int main(void)
     test_utf8_validation();
     test_u8_count();
     test_u8_slice();
+    test_trim_simd();
     printf("simd_enabled=%d little_endian=%d: %d checks, %d failed\n",
            mstr_test_simd_enabled_(), mstr_test_little_endian_(), g_run, g_fail);
     return g_fail != 0;

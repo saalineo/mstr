@@ -574,6 +574,32 @@ typedef char iter_size_fits_[(sizeof(size_t) <= 8) ? 1 : -1];
 
 #if defined(MSTR_TEST_SIMD) || \
     (!((defined(__GNUC__) || defined(__clang__)) && !defined(MSTR_NO_GNU_EXT)) && \
+     !defined(_MSC_VER))
+static inline unsigned simd_ctz32_scalar_(uint32_t m)
+{
+    unsigned n = 0;
+    if ((m & 0x0000FFFFu) == 0) { n += 16u; m >>= 16; }
+    if ((m & 0x000000FFu) == 0) { n += 8u;  m >>= 8; }
+    if ((m & 0x0000000Fu) == 0) { n += 4u;  m >>= 4; }
+    if ((m & 0x00000003u) == 0) { n += 2u;  m >>= 2; }
+    if ((m & 0x00000001u) == 0) { n += 1u; }
+    return n;
+}
+
+static inline unsigned simd_clz32_scalar_(uint32_t m)
+{
+    unsigned n = 0;
+    if ((m & 0xFFFF0000u) == 0) { n += 16u; m <<= 16; }
+    if ((m & 0xFF000000u) == 0) { n += 8u;  m <<= 8; }
+    if ((m & 0xF0000000u) == 0) { n += 4u;  m <<= 4; }
+    if ((m & 0xC0000000u) == 0) { n += 2u;  m <<= 2; }
+    if ((m & 0x80000000u) == 0) { n += 1u; }
+    return n;
+}
+#endif
+
+#if defined(MSTR_TEST_SIMD) || \
+    (!((defined(__GNUC__) || defined(__clang__)) && !defined(MSTR_NO_GNU_EXT)) && \
      !(defined(_MSC_VER) && defined(_M_X64)))
 static inline unsigned simd_ctz64_scalar_(uint64_t m)
 {
@@ -662,6 +688,28 @@ static inline uint64_t iter_blsr64_(uint64_t m) { return (uint64_t)_blsr_u64(m);
 #else
 static inline unsigned iter_tzcnt64_(uint64_t m) { return iter_ctz64_(m); }
 static inline uint64_t iter_blsr64_(uint64_t m) { return m & (m - 1u); }
+#endif
+
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(MSTR_NO_GNU_EXT)
+static inline unsigned iter_ctz32_(uint32_t m) { return (unsigned)__builtin_ctz(m); }
+static inline unsigned iter_clz32_(uint32_t m) { return (unsigned)__builtin_clz(m); }
+#elif defined(_MSC_VER)
+#include <intrin.h>
+static inline unsigned iter_ctz32_(uint32_t m)
+{
+    unsigned long idx = 0;
+    _BitScanForward(&idx, m);
+    return (unsigned)idx;
+}
+static inline unsigned iter_clz32_(uint32_t m)
+{
+    unsigned long idx = 0;
+    _BitScanReverse(&idx, m);
+    return 31u - (unsigned)idx;
+}
+#else
+static inline unsigned iter_ctz32_(uint32_t m) { return simd_ctz32_scalar_(m); }
+static inline unsigned iter_clz32_(uint32_t m) { return simd_clz32_scalar_(m); }
 #endif
 
 /* --- C99-compatible SWAR helpers (memcpy for unaligned loads) --- */
@@ -905,14 +953,160 @@ int mstr_ends_with(mstr s, mstr x)
     return xl <= sl && (xl == 0 || memcmp(mstr_ptr(&s) + (sl - xl), mstr_ptr(&x), xl) == 0);
 }
 
-static int is_ws_(char c) { return c == ' ' || (c >= '\t' && c <= '\r'); }
+static inline int is_ws_(char c)
+{
+    unsigned char u = (unsigned char)c;
+    return u == ' ' || (unsigned)(u - '\t') <= (unsigned)('\r' - '\t');
+}
+
+#ifdef MSTR_TEST_SIMD
+static void trim_bounds_scalar_(const char *p, size_t n, int left, int right,
+                                size_t *out_b, size_t *out_e)
+{
+    size_t b = 0, e = n;
+    if (left) while (b < e && is_ws_(p[b])) b++;
+    if (right) while (e > b && is_ws_(p[e - 1u])) e--;
+    *out_b = b;
+    *out_e = e;
+}
+#endif
+
+#if MSTR_UTF8_AVX2 || MSTR_UTF8_SSSE3 || MSTR_UTF8_NEON
+static const uint8_t ws_nibble_lut_[16] = {
+    ' ', 0, 0, 0, 0, 0, 0, 0,
+    0, '\t', '\n', '\v', '\f', '\r', 0, 0
+};
+#endif
+
+#if MSTR_UTF8_NEON
+static inline uint32_t ws_mask16_neon_(uint8x16_t v, uint8x16_t lut, uint8x16_t low_mask)
+{
+    static const uint8_t bit_mask_data[16] = {
+        0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80,
+        0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80
+    };
+    uint8x16_t bmask = vld1q_u8(bit_mask_data);
+    uint8x16_t eq = vceqq_u8(v, vqtbl1q_u8(lut, vandq_u8(v, low_mask)));
+    uint8x16_t s0 = vpaddq_u8(vandq_u8(eq, bmask), vdupq_n_u8(0));
+    uint8x16_t s1 = vpaddq_u8(s0, s0);
+    uint8x16_t s2 = vpaddq_u8(s1, s1);
+    return (uint32_t)vgetq_lane_u16(vreinterpretq_u16_u8(s2), 0);
+}
+#endif
+
+static void trim_bounds_(const char *p, size_t n, int left, int right,
+                         size_t *out_b, size_t *out_e)
+{
+    size_t b = 0, e = n;
+    if (n == 0u) { *out_b = 0u; *out_e = 0u; return; }
+
+    if (left && is_ws_(p[0])) {
+        size_t lim = e < 8u ? e : 8u;
+        while (b < lim && is_ws_(p[b])) b++;
+#if MSTR_UTF8_AVX2
+        if (b == 8u && e - b >= 32u) {
+            uint8_t lut_dup[32];
+            __m256i lut, low_mask = _mm256_set1_epi8(0x0F);
+            memcpy(lut_dup, ws_nibble_lut_, 16u);
+            memcpy(lut_dup + 16u, ws_nibble_lut_, 16u);
+            lut = _mm256_loadu_si256((const __m256i *)(const void *)lut_dup);
+            while (e - b >= 32u) {
+                __m256i v = _mm256_loadu_si256((const __m256i *)(const void *)(p + b));
+                __m256i cand = _mm256_shuffle_epi8(lut, _mm256_and_si256(v, low_mask));
+                uint32_t ws = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, cand));
+                uint32_t non_ws = ~ws;
+                if (non_ws != 0u) { b += (size_t)iter_ctz32_(non_ws); break; }
+                b += 32u;
+            }
+        }
+#elif MSTR_UTF8_SSSE3
+        if (b == 8u && e - b >= 16u) {
+            __m128i lut = _mm_loadu_si128((const __m128i *)(const void *)ws_nibble_lut_);
+            __m128i low_mask = _mm_set1_epi8(0x0F);
+            while (e - b >= 16u) {
+                __m128i v = _mm_loadu_si128((const __m128i *)(const void *)(p + b));
+                __m128i cand = _mm_shuffle_epi8(lut, _mm_and_si128(v, low_mask));
+                uint32_t ws = (uint32_t)(unsigned)_mm_movemask_epi8(_mm_cmpeq_epi8(v, cand));
+                uint32_t non_ws = (~ws) & 0xFFFFu;
+                if (non_ws != 0u) { b += (size_t)iter_ctz32_(non_ws); break; }
+                b += 16u;
+            }
+        }
+#elif MSTR_UTF8_NEON
+        if (b == 8u && e - b >= 16u) {
+            uint8x16_t lut = vld1q_u8(ws_nibble_lut_);
+            uint8x16_t low_mask = vdupq_n_u8(0x0Fu);
+            while (e - b >= 16u) {
+                uint8x16_t v = vld1q_u8((const uint8_t *)(p + b));
+                uint32_t ws = ws_mask16_neon_(v, lut, low_mask);
+                uint32_t non_ws = (~ws) & 0xFFFFu;
+                if (non_ws != 0u) { b += (size_t)iter_ctz32_(non_ws); break; }
+                b += 16u;
+            }
+        }
+#endif
+        while (b < e && is_ws_(p[b])) b++;
+    }
+
+    if (right && e > b && is_ws_(p[e - 1u])) {
+        size_t orig_e = e;
+        size_t lim = (e - b < 8u) ? b : (e - 8u);
+        while (e > lim && is_ws_(p[e - 1u])) e--;
+#if MSTR_UTF8_AVX2
+        if (e == orig_e - 8u && e - b >= 32u) {
+            uint8_t lut_dup[32];
+            __m256i lut, low_mask = _mm256_set1_epi8(0x0F);
+            memcpy(lut_dup, ws_nibble_lut_, 16u);
+            memcpy(lut_dup + 16u, ws_nibble_lut_, 16u);
+            lut = _mm256_loadu_si256((const __m256i *)(const void *)lut_dup);
+            while (e - b >= 32u) {
+                __m256i v = _mm256_loadu_si256((const __m256i *)(const void *)(p + e - 32u));
+                __m256i cand = _mm256_shuffle_epi8(lut, _mm256_and_si256(v, low_mask));
+                uint32_t ws = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, cand));
+                uint32_t non_ws = ~ws;
+                if (non_ws != 0u) { e -= (size_t)iter_clz32_(non_ws); break; }
+                e -= 32u;
+            }
+        }
+#elif MSTR_UTF8_SSSE3
+        if (e == orig_e - 8u && e - b >= 16u) {
+            __m128i lut = _mm_loadu_si128((const __m128i *)(const void *)ws_nibble_lut_);
+            __m128i low_mask = _mm_set1_epi8(0x0F);
+            while (e - b >= 16u) {
+                __m128i v = _mm_loadu_si128((const __m128i *)(const void *)(p + e - 16u));
+                __m128i cand = _mm_shuffle_epi8(lut, _mm_and_si128(v, low_mask));
+                uint32_t ws = (uint32_t)(unsigned)_mm_movemask_epi8(_mm_cmpeq_epi8(v, cand));
+                uint32_t non_ws = (~ws) & 0xFFFFu;
+                if (non_ws != 0u) { e -= (size_t)(iter_clz32_(non_ws) - 16u); break; }
+                e -= 16u;
+            }
+        }
+#elif MSTR_UTF8_NEON
+        if (e == orig_e - 8u && e - b >= 16u) {
+            uint8x16_t lut = vld1q_u8(ws_nibble_lut_);
+            uint8x16_t low_mask = vdupq_n_u8(0x0Fu);
+            while (e - b >= 16u) {
+                uint8x16_t v = vld1q_u8((const uint8_t *)(p + e - 16u));
+                uint32_t ws = ws_mask16_neon_(v, lut, low_mask);
+                uint32_t non_ws = (~ws) & 0xFFFFu;
+                if (non_ws != 0u) { e -= (size_t)(iter_clz32_(non_ws) - 16u); break; }
+                e -= 16u;
+            }
+        }
+#else
+        (void)orig_e;
+#endif
+        while (e > b && is_ws_(p[e - 1u])) e--;
+    }
+
+    *out_b = b;
+    *out_e = e;
+}
 
 static mstr trim_(mstr s, int left, int right)
 {
-    const char *p = mstr_ptr(&s);
-    size_t b = 0, e = mstr_len(s);
-    if (left) while (b < e && is_ws_(p[b])) b++;
-    if (right) while (e > b && is_ws_(p[e - 1])) e--;
+    size_t b = 0, e = 0;
+    trim_bounds_(mstr_ptr(&s), mstr_len(s), left, right, &b, &e);
     return mstr_sub_(&s, b, e - b);
 }
 
@@ -1062,8 +1256,7 @@ mstr mstr_trim_case_replace_all(mstr s, mstr_ascii_case mode, mstr from, mstr to
 
     if (mode != MSTR_ASCII_KEEP && mode != MSTR_ASCII_UPPER && mode != MSTR_ASCII_LOWER)
         mstr_fail_(0, 0, "mstr_trim_case_replace_all: invalid ASCII case mode");
-    while (b < e && is_ws_(sp[b])) b++;
-    while (e > b && is_ws_(sp[e - 1])) e--;
+    trim_bounds_(sp, sl, 1, 1, &b, &e);
     n = e - b;
 
     /* The overwhelmingly common normalisation form is one-byte replacement.
@@ -2767,5 +2960,19 @@ int mstr_test_u8_slice_bounds_(const char *p, size_t len, size_t begin, size_t e
                                size_t *bb, size_t *be)
 {
     return u8_slice_bounds_(p, len, begin, end, bb, be);
+}
+unsigned mstr_test_ctz32_(uint32_t m) { return iter_ctz32_(m); }
+unsigned mstr_test_ctz32_scalar_(uint32_t m) { return simd_ctz32_scalar_(m); }
+unsigned mstr_test_clz32_(uint32_t m) { return iter_clz32_(m); }
+unsigned mstr_test_clz32_scalar_(uint32_t m) { return simd_clz32_scalar_(m); }
+void mstr_test_trim_bounds_scalar_(const char *p, size_t len, int left, int right,
+                                   size_t *b, size_t *e)
+{
+    trim_bounds_scalar_(p, len, left, right, b, e);
+}
+void mstr_test_trim_bounds_(const char *p, size_t len, int left, int right,
+                            size_t *b, size_t *e)
+{
+    trim_bounds_(p, len, left, right, b, e);
 }
 #endif
