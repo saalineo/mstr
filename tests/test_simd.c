@@ -46,6 +46,9 @@ extern void mstr_test_trim_bounds_(const char *p, size_t len, int left, int righ
                                    size_t *b, size_t *e);
 extern mstr mstr_test_casemap_scalar_(mstr s, int up);
 extern mstr mstr_test_casemap_(mstr s, int up);
+extern size_t mstr_test_raw_find_scalar_(const char *h, size_t hl, const char *n, size_t nl);
+extern size_t mstr_test_raw_find_(const char *h, size_t hl, const char *n, size_t nl);
+extern mstr mstr_test_trim_case_replace_1b_scalar_(mstr s, mstr_ascii_case mode, mstr from, mstr to);
 
 static int g_run, g_fail;
 
@@ -924,6 +927,149 @@ static void test_casemap_simd(void)
     }
 }
 
+static void test_raw_find_simd(void)
+{
+    char hay[320];
+    char pat[128];
+    size_t nl, pos, hl = 192u, i;
+
+    /* Pattern lengths 1..50, plus >50 (51, 64, 100): first, middle, last, absent, near-miss */
+    {
+        static const size_t extra_lens[] = { 51u, 64u, 100u };
+        size_t ti, total = 50u + (sizeof extra_lens / sizeof extra_lens[0]);
+        for (ti = 0; ti < total; ti++) {
+            nl = (ti < 50u) ? (ti + 1u) : extra_lens[ti - 50u];
+            for (i = 0; i < nl; i++) pat[i] = (char)('a' + (i % 23u));
+
+            /* Test positions: first (0), vector-boundary (15, 16, 31, 32, 33), last (hl - nl) */
+            {
+                size_t positions[7];
+                size_t np = 0, pi;
+                positions[np++] = 0u;
+                positions[np++] = 15u;
+                positions[np++] = 16u;
+                positions[np++] = 31u;
+                positions[np++] = 32u;
+                positions[np++] = 33u;
+                positions[np++] = hl - nl;
+
+                for (pi = 0; pi < np; pi++) {
+                    pos = positions[pi];
+                    if (pos + nl > hl) continue;
+                    memset(hay, 'Z', hl);
+                    /* Plant a near-miss before pos (matching first and last byte) when possible */
+                    if (pos >= nl + 2u && nl >= 2u) {
+                        memcpy(hay + 1u, pat, nl);
+                        hay[1u + (nl / 2u)] = '!';
+                    }
+                    memcpy(hay + pos, pat, nl);
+                    CHECK(mstr_test_raw_find_(hay, hl, pat, nl) == pos);
+                    CHECK(mstr_test_raw_find_(hay, hl, pat, nl) ==
+                          mstr_test_raw_find_scalar_(hay, hl, pat, nl));
+                }
+
+                /* Absent pattern (even with matching endpoints) */
+                memset(hay, 'Z', hl);
+                if (nl >= 2u && hl >= nl + 10u) {
+                    memcpy(hay + 5u, pat, nl);
+                    hay[5u + (nl / 2u)] = '?';
+                    memcpy(hay + hl - nl, pat, nl);
+                    hay[hl - nl + (nl / 2u)] = '?';
+                }
+                CHECK(mstr_test_raw_find_(hay, hl, pat, nl) == MSTR_NPOS);
+                CHECK(mstr_test_raw_find_(hay, hl, pat, nl) ==
+                      mstr_test_raw_find_scalar_(hay, hl, pat, nl));
+            }
+        }
+    }
+
+    /* Unaligned offsets + exact-size heap buffer (no padding past hl) */
+    for (i = 0; i < 16u; i++) {
+        size_t exact_hl = 48u + i;
+        char *exact = (char *)malloc(exact_hl);
+        CHECK(exact != NULL);
+        if (!exact) continue;
+        memset(exact, 'x', exact_hl);
+        memcpy(pat, "needle_123", 10u);
+        memcpy(exact + exact_hl - 10u, pat, 10u);
+        CHECK(mstr_test_raw_find_(exact, exact_hl, pat, 10u) == exact_hl - 10u);
+        CHECK(mstr_test_raw_find_(exact, exact_hl, pat, 10u) ==
+              mstr_test_raw_find_scalar_(exact, exact_hl, pat, 10u));
+        free(exact);
+    }
+
+    /* Empty needle / needle longer than haystack */
+    CHECK(mstr_test_raw_find_(hay, 10u, pat, 0u) == 0u);
+    CHECK(mstr_test_raw_find_(hay, 5u, pat, 6u) == MSTR_NPOS);
+}
+
+static void test_trim_case_replace_1b_simd(void)
+{
+    static const mstr_ascii_case modes[3] = {
+        MSTR_ASCII_KEEP, MSTR_ASCII_UPPER, MSTR_ASCII_LOWER
+    };
+    char buf[256];
+    size_t len, off, mi, i;
+
+    /* All 3 modes across lengths 0..160 and unaligned offsets */
+    for (mi = 0; mi < 3u; mi++) {
+        mstr_ascii_case mode = modes[mi];
+        for (off = 0; off < 16u; off += 5u) {
+            for (len = 0; len <= 160u; len++) {
+                static const unsigned char pat[] = {
+                    ' ', '\t', 'a', 'z', 'A', 'Z', 'm', 'M', '0', '_',
+                    0x80u, 0xC3u, 0xA9u, 0xFFu
+                };
+                for (i = 0; i < len; i++) {
+                    buf[off + i] = (char)pat[(i + off) % (sizeof pat)];
+                }
+                mstr_scope {
+                    mstr s = mstr_from_n(buf + off, len);
+                    mstr got = mstr_trim_case_replace_all(s, mode, mstr_from(" "), mstr_from("_"));
+                    mstr ref = mstr_test_trim_case_replace_1b_scalar_(s, mode, mstr_from(" "), mstr_from("_"));
+                    CHECK(mstr_eq(got, ref));
+
+                    /* Transformation ordering: trim -> case -> replace */
+                    got = mstr_trim_case_replace_all(s, mode, mstr_from("a"), mstr_from("!"));
+                    ref = mstr_test_trim_case_replace_1b_scalar_(s, mode, mstr_from("a"), mstr_from("!"));
+                    CHECK(mstr_eq(got, ref));
+
+                    got = mstr_trim_case_replace_all(s, mode, mstr_from("A"), mstr_from("!"));
+                    ref = mstr_test_trim_case_replace_1b_scalar_(s, mode, mstr_from("A"), mstr_from("!"));
+                    CHECK(mstr_eq(got, ref));
+                }
+            }
+        }
+    }
+
+    /* No-op input avoids allocation (returns view into original backing for >SSO) */
+    mstr_scope {
+        char noop_buf[80];
+        mstr s, out;
+        memset(noop_buf, 'A', sizeof noop_buf);
+        s = mstr_from_n(noop_buf, sizeof noop_buf);
+        out = mstr_trim_case_replace_all(s, MSTR_ASCII_UPPER, mstr_from(" "), mstr_from("_"));
+        CHECK(mstr_eq(out, s));
+        CHECK(mstr_ptr(&out) == mstr_ptr(&s));
+
+        out = mstr_trim_case_replace_all(s, MSTR_ASCII_KEEP, mstr_from("A"), mstr_from("A"));
+        CHECK(mstr_eq(out, s));
+        CHECK(mstr_ptr(&out) == mstr_ptr(&s));
+    }
+
+    /* Overlapping input/output views (s, from, and to all slice the same backing mstr) */
+    mstr_scope {
+        mstr backing = mstr_from("   Hello_World_From_Overlapping_Views_1234567890   ");
+        mstr s = mstr_slice(backing, 0u, mstr_len(backing));
+        mstr from_view = mstr_slice(backing, 8u, 9u); /* "_" */
+        mstr to_view = mstr_slice(backing, 0u, 1u);   /* " " */
+        mstr got = mstr_trim_case_replace_all(s, MSTR_ASCII_UPPER, from_view, to_view);
+        mstr ref = mstr_test_trim_case_replace_1b_scalar_(s, MSTR_ASCII_UPPER, from_view, to_view);
+        CHECK(mstr_eq(got, ref));
+        CHECK(mstr_eq(got, mstr_from("HELLO WORLD FROM OVERLAPPING VIEWS 1234567890")));
+    }
+}
+
 int main(void)
 {
     test_bit_helpers();
@@ -935,6 +1081,8 @@ int main(void)
     test_u8_slice();
     test_trim_simd();
     test_casemap_simd();
+    test_raw_find_simd();
+    test_trim_case_replace_1b_simd();
     printf("simd_enabled=%d little_endian=%d: %d checks, %d failed\n",
            mstr_test_simd_enabled_(), mstr_test_little_endian_(), g_run, g_fail);
     return g_fail != 0;

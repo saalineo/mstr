@@ -770,6 +770,126 @@ static size_t w7_mix128_simd(long iters) { return w7_mstr_upper(g_w7_mix128_m, i
 static size_t w7_mix1k_scalar(long iters) { return w7_scalar_upper(g_w7_mix1k_m, iters); }
 static size_t w7_mix1k_simd(long iters) { return w7_mstr_upper(g_w7_mix1k_m, iters); }
 
+/* ================= W8: mstr_find (memchr+memcmp vs LP-SIMD-Naive-search) ================= */
+static char g_w8_hay[1025];
+static mstr g_w8_hay_m;
+static mstr g_w8_p4, g_w8_p16, g_w8_p40, g_w8_pabs;
+
+static void build_w8(void)
+{
+    static const char text[] =
+        "the quick brown fox jumps over the lazy dog and keeps running through the quiet forest ";
+    size_t i, tlen = sizeof text - 1u;
+    for (i = 0; i < 1024u; i++) g_w8_hay[i] = text[i % tlen];
+    /* Plant unique match near the end */
+    memcpy(g_w8_hay + 960u, "needle_4needle_16_pattern_xyz_0123456789", 40u);
+    g_w8_hay[1024] = 0;
+    g_w8_hay_m = mstr_from(g_w8_hay);
+    g_w8_p4 = mstr_from("le_4");
+    g_w8_p16 = mstr_from("needle_16_patter");
+    g_w8_p40 = mstr_from("needle_4needle_16_pattern_xyz_0123456789");
+    /* Absent pattern starting with 'e' (frequent in English text) */
+    g_w8_pabs = mstr_from("e_absent_pattern");
+}
+
+static size_t w8_memchr_memcmp(mstr hay, mstr ndl, long iters)
+{
+    const char *h = mstr_ptr(&hay), *n = mstr_ptr(&ndl);
+    size_t hl = mstr_len(hay), nl = mstr_len(ndl), acc = 0;
+    long rep;
+    for (rep = 0; rep < iters; rep++) {
+        size_t i = 0, res = MSTR_NPOS;
+        while (i + nl <= hl) {
+            const char *hit = (const char *)memchr(h + i, (unsigned char)n[0], hl - nl - i + 1u);
+            if (!hit) break;
+            i = (size_t)(hit - h);
+            if (memcmp(hit, n, nl) == 0) { res = i; break; }
+            i++;
+        }
+        acc += res + 1u;
+    }
+    return acc;
+}
+
+static size_t w8_mstr_find(mstr hay, mstr ndl, long iters)
+{
+    size_t acc = 0;
+    long rep;
+    for (rep = 0; rep < iters; rep++) {
+        acc += mstr_find_p(&hay, &ndl) + 1u;
+    }
+    return acc;
+}
+
+static size_t w8_p4_scalar(long iters) { return w8_memchr_memcmp(g_w8_hay_m, g_w8_p4, iters); }
+static size_t w8_p4_simd(long iters) { return w8_mstr_find(g_w8_hay_m, g_w8_p4, iters); }
+static size_t w8_p16_scalar(long iters) { return w8_memchr_memcmp(g_w8_hay_m, g_w8_p16, iters); }
+static size_t w8_p16_simd(long iters) { return w8_mstr_find(g_w8_hay_m, g_w8_p16, iters); }
+static size_t w8_p40_scalar(long iters) { return w8_memchr_memcmp(g_w8_hay_m, g_w8_p40, iters); }
+static size_t w8_p40_simd(long iters) { return w8_mstr_find(g_w8_hay_m, g_w8_p40, iters); }
+static size_t w8_pabs_scalar(long iters) { return w8_memchr_memcmp(g_w8_hay_m, g_w8_pabs, iters); }
+static size_t w8_pabs_simd(long iters) { return w8_mstr_find(g_w8_hay_m, g_w8_pabs, iters); }
+
+/* ================= W9: mstr_trim_case_replace_all (nested vs fused SIMD) ================= */
+static char g_w9_sso[24];
+static char g_w9_1k[1025];
+static char g_w9_noop[1025];
+static mstr g_w9_sso_m, g_w9_110_m, g_w9_1k_m, g_w9_noop_m;
+
+static void build_w9(void)
+{
+    static const char pat[] = "  hello world test  ";
+    size_t i;
+    memcpy(g_w9_sso, pat, 21u);
+    g_w9_sso_m = mstr_from(g_w9_sso);
+    g_w9_110_m = mstr_from(W1_IN);
+
+    memset(g_w9_1k, ' ', 8);
+    for (i = 8u; i < 1016u; i++) g_w9_1k[i] = W1_IN[(i - 8u) % strlen(W1_IN)];
+    memset(g_w9_1k + 1016u, ' ', 8);
+    g_w9_1k[1024] = 0;
+    g_w9_1k_m = mstr_from(g_w9_1k);
+
+    memset(g_w9_noop, 'A', 1024);
+    g_w9_noop[1024] = 0;
+    g_w9_noop_m = mstr_from(g_w9_noop);
+}
+
+static size_t w9_nested(mstr s, long iters)
+{
+    size_t acc = 0;
+    long i;
+    for (i = 0; i < iters; i++) {
+        mstr_scope {
+            mstr r = mstr_replace_all(mstr_upper(mstr_trim(s)), S(" "), S("_"));
+            acc += mstr_len(r) + 1u;
+        }
+    }
+    return acc;
+}
+
+static size_t w9_fused(mstr s, long iters)
+{
+    size_t acc = 0;
+    long i;
+    for (i = 0; i < iters; i++) {
+        mstr_scope {
+            mstr r = mstr_trim_case_replace_all(s, MSTR_ASCII_UPPER, S(" "), S("_"));
+            acc += mstr_len(r) + 1u;
+        }
+    }
+    return acc;
+}
+
+static size_t w9_sso_nested(long iters) { return w9_nested(g_w9_sso_m, iters); }
+static size_t w9_sso_fused(long iters) { return w9_fused(g_w9_sso_m, iters); }
+static size_t w9_110_nested(long iters) { return w9_nested(g_w9_110_m, iters); }
+static size_t w9_110_fused(long iters) { return w9_fused(g_w9_110_m, iters); }
+static size_t w9_1k_nested(long iters) { return w9_nested(g_w9_1k_m, iters); }
+static size_t w9_1k_fused(long iters) { return w9_fused(g_w9_1k_m, iters); }
+static size_t w9_noop_nested(long iters) { return w9_nested(g_w9_noop_m, iters); }
+static size_t w9_noop_fused(long iters) { return w9_fused(g_w9_noop_m, iters); }
+
 /* ================= harness ================= */
 typedef size_t (*w1_fn)(const char *, char *, size_t);
 typedef size_t (*w2_fn)(const char *);
@@ -977,6 +1097,42 @@ static void print_w7(const w3_row *rows, int n, int md)
     }
 }
 
+static void print_w8(const w3_row *rows, int n, int md)
+{
+    int i;
+    if (md) {
+        printf("\n### W8: mstr_find (memchr+memcmp vs LP-SIMD-Naive-search)\n\n"
+               "| workload | memchr+memcmp (ns/op) | mstr_find (ns/op) | speedup |\n|---|---:|---:|---:|\n");
+        for (i = 0; i < n; i++)
+            printf("| %s | %.1f | %.1f | %.2fx |\n", rows[i].name, rows[i].val_ns, rows[i].ptr_ns,
+                   rows[i].val_ns / rows[i].ptr_ns);
+    } else {
+        printf("\nW8: mstr_find (memchr+memcmp vs LP-SIMD-Naive-search)\n%-26s %12s %12s %10s\n",
+               "workload", "memchr ns", "mstr_find ns", "speedup");
+        for (i = 0; i < n; i++)
+            printf("%-26s %12.1f %12.1f %9.2fx\n", rows[i].name, rows[i].val_ns, rows[i].ptr_ns,
+                   rows[i].val_ns / rows[i].ptr_ns);
+    }
+}
+
+static void print_w9(const w3_row *rows, int n, int md)
+{
+    int i;
+    if (md) {
+        printf("\n### W9: mstr_trim_case_replace_all (nested vs fused SIMD)\n\n"
+               "| workload | nested (ns/op) | fused (ns/op) | speedup |\n|---|---:|---:|---:|\n");
+        for (i = 0; i < n; i++)
+            printf("| %s | %.1f | %.1f | %.2fx |\n", rows[i].name, rows[i].val_ns, rows[i].ptr_ns,
+                   rows[i].val_ns / rows[i].ptr_ns);
+    } else {
+        printf("\nW9: mstr_trim_case_replace_all (nested vs fused SIMD)\n%-26s %12s %12s %10s\n",
+               "workload", "nested ns", "fused ns", "speedup");
+        for (i = 0; i < n; i++)
+            printf("%-26s %12.1f %12.1f %9.2fx\n", rows[i].name, rows[i].val_ns, rows[i].ptr_ns,
+                   rows[i].val_ns / rows[i].ptr_ns);
+    }
+}
+
 static void print_rows(const char *title, const row *rows, int n, int md, int with_retained)
 {
     int i;
@@ -1002,7 +1158,7 @@ int main(int argc, char **argv)
     char ref[512], got[512];
     size_t rn, gn, i;
     row r1[6], r2[6];
-    w3_row r3[6], r4[7], r5[6], r6[4], r7[4];
+    w3_row r3[6], r4[7], r5[6], r6[4], r7[4], r8[4], r9[4];
     w1_fn f1[6] = {w1_malloc_steps, w1_malloc_fused, w1_sds, w1_mstr_nested, w1_mstr_pipe, w1_mstr_fused};
     w2_fn f2[6] = {w2_mstr_each, w2_mstr_each_prebuilt, w2_mstr_split, w2_sds, w2_malloc_dup, w2_malloc_scan};
 
@@ -1015,6 +1171,8 @@ int main(int argc, char **argv)
     build_w5();
     build_w6();
     build_w7();
+    build_w8();
+    build_w9();
 
     /* all implementations must agree before anything is timed */
     rn = w1_malloc_fused(W1_IN, ref, sizeof ref);
@@ -1072,5 +1230,15 @@ int main(int argc, char **argv)
     r7[2] = run_w4("upper: mixed (128B)", w7_mix128_scalar, w7_mix128_simd);
     r7[3] = run_w4("upper: mixed (1KB)", w7_mix1k_scalar, w7_mix1k_simd);
     print_w7(r7, 4, md);
+    r8[0] = run_w4("find: 4B in 1KB", w8_p4_scalar, w8_p4_simd);
+    r8[1] = run_w4("find: 16B in 1KB", w8_p16_scalar, w8_p16_simd);
+    r8[2] = run_w4("find: 40B in 1KB", w8_p40_scalar, w8_p40_simd);
+    r8[3] = run_w4("find: absent 16B in 1KB", w8_pabs_scalar, w8_pabs_simd);
+    print_w8(r8, 4, md);
+    r9[0] = run_w4("fused: SSO (20B)", w9_sso_nested, w9_sso_fused);
+    r9[1] = run_w4("fused: 110B line", w9_110_nested, w9_110_fused);
+    r9[2] = run_w4("fused: 1KB line", w9_1k_nested, w9_1k_fused);
+    r9[3] = run_w4("fused: 1KB no-op", w9_noop_nested, w9_noop_fused);
+    print_w9(r9, 4, md);
     return g_sink == 0;
 }
