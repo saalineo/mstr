@@ -695,6 +695,81 @@ static size_t w6_long_simd(long iters) { return w6_mstr_trim(g_w6_long_ws_m, ite
 static size_t w6_all_scalar(long iters) { return w6_scalar_trim(g_w6_all_ws_m, iters); }
 static size_t w6_all_simd(long iters) { return w6_mstr_trim(g_w6_all_ws_m, iters); }
 
+/* ================= W7: mstr_upper (scalar vs SWAR/SIMD) ================= */
+static char g_w7_sso[24];
+static char g_w7_nochg[1025];
+static char g_w7_mix128[129];
+static char g_w7_mix1k[1025];
+static mstr g_w7_sso_m, g_w7_nochg_m, g_w7_mix128_m, g_w7_mix1k_m;
+
+static void build_w7(void)
+{
+    static const char pat[] = "AbCdEfGhIjKlMnOpQrStUvWxYz012345";
+    size_t i;
+    for (i = 0; i < 20u; i++) g_w7_sso[i] = pat[i % (sizeof pat - 1u)];
+    g_w7_sso[20] = 0;
+    g_w7_sso_m = mstr_from(g_w7_sso);
+
+    memset(g_w7_nochg, 'A', 1024);
+    g_w7_nochg[1024] = 0;
+    g_w7_nochg_m = mstr_from(g_w7_nochg);
+
+    for (i = 0; i < 128u; i++) g_w7_mix128[i] = pat[i % (sizeof pat - 1u)];
+    g_w7_mix128[128] = 0;
+    g_w7_mix128_m = mstr_from(g_w7_mix128);
+
+    for (i = 0; i < 1024u; i++) g_w7_mix1k[i] = pat[i % (sizeof pat - 1u)];
+    g_w7_mix1k[1024] = 0;
+    g_w7_mix1k_m = mstr_from(g_w7_mix1k);
+}
+
+static size_t w7_scalar_upper(mstr s, long iters)
+{
+    const char *p = mstr_ptr(&s);
+    size_t n = mstr_len(s), acc = 0;
+    long i;
+    for (i = 0; i < iters; i++) {
+        mstr_scope {
+            size_t j, k;
+            for (j = 0; j < n; j++)
+                if ((unsigned)((unsigned char)p[j] - 'a') < 26u) break;
+            if (j == n) {
+                acc += n + 1u;
+            } else {
+                char buf[1025];
+                for (k = 0; k < n; k++) {
+                    unsigned char c = (unsigned char)p[k];
+                    buf[k] = ((unsigned)(c - 'a') < 26u) ? (char)(c ^ 0x20u) : (char)c;
+                }
+                acc += mstr_len(mstr_from_n(buf, n)) + 1u;
+            }
+        }
+    }
+    return acc;
+}
+
+static size_t w7_mstr_upper(mstr s, long iters)
+{
+    size_t acc = 0;
+    long i;
+    for (i = 0; i < iters; i++) {
+        mstr_scope {
+            mstr u = mstr_upper(s);
+            acc += mstr_len(u) + 1u;
+        }
+    }
+    return acc;
+}
+
+static size_t w7_sso_scalar(long iters) { return w7_scalar_upper(g_w7_sso_m, iters); }
+static size_t w7_sso_simd(long iters) { return w7_mstr_upper(g_w7_sso_m, iters); }
+static size_t w7_nochg_scalar(long iters) { return w7_scalar_upper(g_w7_nochg_m, iters); }
+static size_t w7_nochg_simd(long iters) { return w7_mstr_upper(g_w7_nochg_m, iters); }
+static size_t w7_mix128_scalar(long iters) { return w7_scalar_upper(g_w7_mix128_m, iters); }
+static size_t w7_mix128_simd(long iters) { return w7_mstr_upper(g_w7_mix128_m, iters); }
+static size_t w7_mix1k_scalar(long iters) { return w7_scalar_upper(g_w7_mix1k_m, iters); }
+static size_t w7_mix1k_simd(long iters) { return w7_mstr_upper(g_w7_mix1k_m, iters); }
+
 /* ================= harness ================= */
 typedef size_t (*w1_fn)(const char *, char *, size_t);
 typedef size_t (*w2_fn)(const char *);
@@ -884,6 +959,24 @@ static void print_w6(const w3_row *rows, int n, int md)
     }
 }
 
+static void print_w7(const w3_row *rows, int n, int md)
+{
+    int i;
+    if (md) {
+        printf("\n### W7: mstr_upper (scalar vs SWAR/SIMD)\n\n"
+               "| workload | scalar (ns/op) | mstr_upper (ns/op) | speedup |\n|---|---:|---:|---:|\n");
+        for (i = 0; i < n; i++)
+            printf("| %s | %.1f | %.1f | %.2fx |\n", rows[i].name, rows[i].val_ns, rows[i].ptr_ns,
+                   rows[i].val_ns / rows[i].ptr_ns);
+    } else {
+        printf("\nW7: mstr_upper (scalar vs SWAR/SIMD)\n%-26s %12s %12s %10s\n",
+               "workload", "scalar ns", "mstr_upper ns", "speedup");
+        for (i = 0; i < n; i++)
+            printf("%-26s %12.1f %12.1f %9.2fx\n", rows[i].name, rows[i].val_ns, rows[i].ptr_ns,
+                   rows[i].val_ns / rows[i].ptr_ns);
+    }
+}
+
 static void print_rows(const char *title, const row *rows, int n, int md, int with_retained)
 {
     int i;
@@ -909,7 +1002,7 @@ int main(int argc, char **argv)
     char ref[512], got[512];
     size_t rn, gn, i;
     row r1[6], r2[6];
-    w3_row r3[6], r4[7], r5[6], r6[4];
+    w3_row r3[6], r4[7], r5[6], r6[4], r7[4];
     w1_fn f1[6] = {w1_malloc_steps, w1_malloc_fused, w1_sds, w1_mstr_nested, w1_mstr_pipe, w1_mstr_fused};
     w2_fn f2[6] = {w2_mstr_each, w2_mstr_each_prebuilt, w2_mstr_split, w2_sds, w2_malloc_dup, w2_malloc_scan};
 
@@ -921,6 +1014,7 @@ int main(int argc, char **argv)
     build_w4();
     build_w5();
     build_w6();
+    build_w7();
 
     /* all implementations must agree before anything is timed */
     rn = w1_malloc_fused(W1_IN, ref, sizeof ref);
@@ -973,5 +1067,10 @@ int main(int argc, char **argv)
     r6[2] = run_w4("trim: long ws (128B+128B)", w6_long_scalar, w6_long_simd);
     r6[3] = run_w4("trim: all ws (1KB)", w6_all_scalar, w6_all_simd);
     print_w6(r6, 4, md);
+    r7[0] = run_w4("upper: SSO (20B)", w7_sso_scalar, w7_sso_simd);
+    r7[1] = run_w4("upper: no change (1KB)", w7_nochg_scalar, w7_nochg_simd);
+    r7[2] = run_w4("upper: mixed (128B)", w7_mix128_scalar, w7_mix128_simd);
+    r7[3] = run_w4("upper: mixed (1KB)", w7_mix1k_scalar, w7_mix1k_simd);
+    print_w7(r7, 4, md);
     return g_sink == 0;
 }

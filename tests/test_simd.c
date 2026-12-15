@@ -44,6 +44,8 @@ extern void mstr_test_trim_bounds_scalar_(const char *p, size_t len, int left, i
                                           size_t *b, size_t *e);
 extern void mstr_test_trim_bounds_(const char *p, size_t len, int left, int right,
                                    size_t *b, size_t *e);
+extern mstr mstr_test_casemap_scalar_(mstr s, int up);
+extern mstr mstr_test_casemap_(mstr s, int up);
 
 static int g_run, g_fail;
 
@@ -851,6 +853,77 @@ static void test_trim_simd(void)
     }
 }
 
+static void test_casemap_simd(void)
+{
+    char buf[256];
+    size_t off, len, i;
+
+    /* Empty string */
+    mstr_scope {
+        mstr empty = mstr_from("");
+        mstr u = mstr_upper(empty);
+        mstr l = mstr_lower(empty);
+        CHECK(mstr_is_empty(u) && mstr_is_empty(l));
+        CHECK(mstr_eq(u, mstr_test_casemap_scalar_(empty, 1)));
+        CHECK(mstr_eq(l, mstr_test_casemap_scalar_(empty, 0)));
+    }
+
+    /* Every byte value 0x00..0xFF in both SSO (16B) and SIMD (64B) lengths */
+    for (i = 0; i < 256u; i++) {
+        unsigned char c = (unsigned char)i;
+        size_t lens[2] = { 16u, 64u };
+        size_t li;
+        for (li = 0; li < 2u; li++) {
+            size_t n = lens[li];
+            memset(buf, (char)c, n);
+            mstr_scope {
+                mstr s = mstr_from_n(buf, n);
+                mstr u = mstr_upper(s);
+                mstr su = mstr_test_casemap_scalar_(s, 1);
+                mstr l = mstr_lower(s);
+                mstr sl = mstr_test_casemap_scalar_(s, 0);
+                CHECK(mstr_eq(u, su));
+                CHECK(mstr_eq(l, sl));
+                if (c < 'a' || c > 'z') {
+                    CHECK(mstr_len(u) == n && memcmp(mstr_ptr(&u), buf, n) == 0);
+                    if (n > MSTR_SSO_MAX) CHECK(mstr_ptr(&u) == mstr_ptr(&s));
+                }
+                if (c < 'A' || c > 'Z') {
+                    CHECK(mstr_len(l) == n && memcmp(mstr_ptr(&l), buf, n) == 0);
+                    if (n > MSTR_SSO_MAX) CHECK(mstr_ptr(&l) == mstr_ptr(&s));
+                }
+            }
+        }
+    }
+
+    /* Mixed-case + non-ASCII bytes across unaligned offsets and lengths 0..160 (SSO + SIMD + tails) */
+    for (off = 0; off < 32u; off += 7u) {
+        for (len = 0; len <= 160u; len++) {
+            for (i = 0; i < len; i++) {
+                static const unsigned char pat[] = {
+                    'a', 'Z', 'm', 'M', '0', '_', '@', '[', '`', '{',
+                    0x80u, 0xC3u, 0xA9u, 0xE2u, 0x82u, 0xACu, 0xFFu
+                };
+                buf[off + i] = (char)pat[(i + off) % (sizeof pat)];
+            }
+            mstr_scope {
+                mstr s = mstr_from_n(buf + off, len);
+                mstr u = mstr_upper(s);
+                mstr l = mstr_lower(s);
+                CHECK(mstr_eq(u, mstr_test_casemap_scalar_(s, 1)));
+                CHECK(mstr_eq(l, mstr_test_casemap_scalar_(s, 0)));
+                /* Idempotence and no-allocation on second pass */
+                if (len > MSTR_SSO_MAX) {
+                    mstr u2 = mstr_upper(u);
+                    mstr l2 = mstr_lower(l);
+                    CHECK(mstr_ptr(&u2) == mstr_ptr(&u));
+                    CHECK(mstr_ptr(&l2) == mstr_ptr(&l));
+                }
+            }
+        }
+    }
+}
+
 int main(void)
 {
     test_bit_helpers();
@@ -861,6 +934,7 @@ int main(void)
     test_u8_count();
     test_u8_slice();
     test_trim_simd();
+    test_casemap_simd();
     printf("simd_enabled=%d little_endian=%d: %d checks, %d failed\n",
            mstr_test_simd_enabled_(), mstr_test_little_endian_(), g_run, g_fail);
     return g_fail != 0;
