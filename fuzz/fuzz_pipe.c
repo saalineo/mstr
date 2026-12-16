@@ -43,7 +43,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n)
                 sj[k] = si[k] + (len - si[k] ? sj[k] % (len - si[k] + 1) : 0);
             }
             /* bound growth: replace by up to 23 bytes could otherwise multiply 6 times (OOM in the harness) */
-            if (kind[k] >= 5 && kind[k] <= 8 && mstr_len(nested) > 1500) kind[k] = 3;
+            if (kind[k] >= 5 && kind[k] <= 8 && mstr_len(nested) > 16384) kind[k] = 3;
             nested = apply(nested, kind[k], a[k], b[k], si[k], sj[k]);
             want[k] = nested;
         }

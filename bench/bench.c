@@ -1022,6 +1022,339 @@ static size_t w11_one_simd(long iters) { return w11_simd_replace_1b(g_w11_one_m,
 static size_t w11_many_scalar(long iters) { return w11_scalar_replace_1b(g_w11_many_m, ',', ';', iters); }
 static size_t w11_many_simd(long iters) { return w11_simd_replace_1b(g_w11_many_m, iters); }
 
+/* ================= W12: multi-KB and out-of-cache workloads ================= */
+#define W12_16K (16u * 1024u)
+#define W12_64K (64u * 1024u)
+#define W12_OOC_SLOTS 8192u
+#define W12_OOC_STRIDE 4096u /* 32 MB total working set (> LLC) */
+
+static char g_w12_16k[W12_16K + 1u];
+static char g_w12_64k[W12_64K + 1u];
+static char *g_w12_ooc_buf;
+static mstr g_w12_16k_m, g_w12_64k_m;
+static mstr g_w12_ooc_m[W12_OOC_SLOTS];
+
+static void build_w12(void)
+{
+    size_t i;
+    for (i = 0; i < W12_16K; i++) {
+        if (i < 32u || i >= W12_16K - 32u) g_w12_16k[i] = ' ';
+        else if (i % 19u == 0u) g_w12_16k[i] = ',';
+        else g_w12_16k[i] = (i & 1u) ? (char)('a' + (i % 26u)) : (char)('A' + (i % 26u));
+    }
+    g_w12_16k[W12_16K] = 0;
+    g_w12_16k_m = mstr_from(g_w12_16k);
+
+    for (i = 0; i < W12_64K; i++) {
+        if (i < 48u || i >= W12_64K - 48u) g_w12_64k[i] = ' ';
+        else if (i % 23u == 0u) g_w12_64k[i] = ',';
+        else g_w12_64k[i] = (i & 1u) ? (char)('a' + (i % 26u)) : (char)('A' + (i % 26u));
+    }
+    g_w12_64k[W12_64K] = 0;
+    g_w12_64k_m = mstr_from(g_w12_64k);
+
+    g_w12_ooc_buf = (char *)malloc((size_t)W12_OOC_SLOTS * W12_OOC_STRIDE);
+    if (!g_w12_ooc_buf) abort();
+    for (i = 0; i < W12_OOC_SLOTS; i++) {
+        char *p = g_w12_ooc_buf + i * W12_OOC_STRIDE;
+        size_t j;
+        for (j = 0; j < W12_OOC_STRIDE - 1u; j++) {
+            p[j] = (j % 17u == 0u) ? ',' : (char)('a' + ((i + j) % 26u));
+        }
+        p[W12_OOC_STRIDE - 1u] = 0;
+        g_w12_ooc_m[i] = mstr_make_long_(MSTR_STATIC, p, W12_OOC_STRIDE - 1u, 0, 0);
+    }
+}
+
+static size_t w12_scalar_upper_m(mstr s, long iters)
+{
+    const char *sp = mstr_ptr(&s);
+    size_t sl = mstr_len(s), acc = 0;
+    long rep;
+    for (rep = 0; rep < iters; rep++) {
+        mstr_scope {
+            mstr out = mstr_from_n(sp, sl);
+            char *d = (char *)mstr_ptr(&out);
+            size_t k;
+            for (k = 0; k < sl; k++) d[k] = up(sp[k]);
+            acc += mstr_len(out) + (size_t)(unsigned char)d[0];
+        }
+    }
+    return acc;
+}
+
+static size_t w12_simd_upper_m(mstr s, long iters)
+{
+    size_t acc = 0;
+    long rep;
+    for (rep = 0; rep < iters; rep++) {
+        mstr_scope {
+            mstr out = mstr_upper(s);
+            acc += mstr_len(out) + (size_t)(unsigned char)mstr_ptr(&out)[0];
+        }
+    }
+    return acc;
+}
+
+static size_t w12_scalar_fused_m(mstr s, long iters)
+{
+    const char *sp = mstr_ptr(&s);
+    size_t sl = mstr_len(s), acc = 0;
+    long rep;
+    for (rep = 0; rep < iters; rep++) {
+        mstr_scope {
+            size_t b = 0, e = sl, n, k;
+            while (b < e && ws(sp[b])) b++;
+            while (e > b && ws(sp[e - 1u])) e--;
+            n = e - b;
+            mstr out = mstr_from_n(sp + b, n);
+            char *d = (char *)mstr_ptr(&out);
+            for (k = 0; k < n; k++) {
+                char c = up(sp[b + k]);
+                d[k] = (c == ',') ? ';' : c;
+            }
+            acc += mstr_len(out) + (size_t)(unsigned char)d[0];
+        }
+    }
+    return acc;
+}
+
+static size_t w12_simd_fused_m(mstr s, long iters)
+{
+    mstr from = mstr_from(","), to = mstr_from(";");
+    size_t acc = 0;
+    long rep;
+    for (rep = 0; rep < iters; rep++) {
+        mstr_scope {
+            mstr out = mstr_trim_case_replace_all(s, MSTR_ASCII_UPPER, from, to);
+            acc += mstr_len(out) + (size_t)(unsigned char)mstr_ptr(&out)[0];
+        }
+    }
+    return acc;
+}
+
+static size_t w12_16k_upper_scalar(long iters) { return w12_scalar_upper_m(g_w12_16k_m, iters); }
+static size_t w12_16k_upper_simd(long iters) { return w12_simd_upper_m(g_w12_16k_m, iters); }
+static size_t w12_64k_upper_scalar(long iters) { return w12_scalar_upper_m(g_w12_64k_m, iters); }
+static size_t w12_64k_upper_simd(long iters) { return w12_simd_upper_m(g_w12_64k_m, iters); }
+static size_t w12_16k_repl_scalar(long iters) { return w11_scalar_replace_1b(g_w12_16k_m, ',', ';', iters); }
+static size_t w12_16k_repl_simd(long iters) { return w11_simd_replace_1b(g_w12_16k_m, iters); }
+static size_t w12_64k_repl_scalar(long iters) { return w11_scalar_replace_1b(g_w12_64k_m, ',', ';', iters); }
+static size_t w12_64k_repl_simd(long iters) { return w11_simd_replace_1b(g_w12_64k_m, iters); }
+static size_t w12_16k_fused_scalar(long iters) { return w12_scalar_fused_m(g_w12_16k_m, iters); }
+static size_t w12_16k_fused_simd(long iters) { return w12_simd_fused_m(g_w12_16k_m, iters); }
+static size_t w12_64k_fused_scalar(long iters) { return w12_scalar_fused_m(g_w12_64k_m, iters); }
+static size_t w12_64k_fused_simd(long iters) { return w12_simd_fused_m(g_w12_64k_m, iters); }
+
+static size_t w12_ooc_upper_scalar(long iters)
+{
+    size_t acc = 0;
+    long rep;
+    for (rep = 0; rep < iters; rep++) {
+        mstr s = g_w12_ooc_m[(size_t)rep & (W12_OOC_SLOTS - 1u)];
+        const char *sp = mstr_ptr(&s);
+        size_t sl = mstr_len(s), k;
+        mstr_scope {
+            mstr out = mstr_from_n(sp, sl);
+            char *d = (char *)mstr_ptr(&out);
+            for (k = 0; k < sl; k++) d[k] = up(sp[k]);
+            acc += mstr_len(out) + (size_t)(unsigned char)d[0];
+        }
+    }
+    return acc;
+}
+
+static size_t w12_ooc_upper_simd(long iters)
+{
+    size_t acc = 0;
+    long rep;
+    for (rep = 0; rep < iters; rep++) {
+        mstr s = g_w12_ooc_m[(size_t)rep & (W12_OOC_SLOTS - 1u)];
+        mstr_scope {
+            mstr out = mstr_upper(s);
+            acc += mstr_len(out) + (size_t)(unsigned char)mstr_ptr(&out)[0];
+        }
+    }
+    return acc;
+}
+
+static size_t w12_ooc_repl_scalar(long iters)
+{
+    size_t acc = 0;
+    long rep;
+    for (rep = 0; rep < iters; rep++) {
+        mstr s = g_w12_ooc_m[(size_t)rep & (W12_OOC_SLOTS - 1u)];
+        const char *sp = mstr_ptr(&s);
+        size_t sl = mstr_len(s), k;
+        mstr_scope {
+            mstr out = mstr_from_n(sp, sl);
+            char *d = (char *)mstr_ptr(&out);
+            for (k = 0; k < sl; k++) d[k] = (sp[k] == ',') ? ';' : sp[k];
+            acc += mstr_len(out) + (size_t)(unsigned char)d[0];
+        }
+    }
+    return acc;
+}
+
+static size_t w12_ooc_repl_simd(long iters)
+{
+    mstr from = mstr_from(","), to = mstr_from(";");
+    size_t acc = 0;
+    long rep;
+    for (rep = 0; rep < iters; rep++) {
+        mstr s = g_w12_ooc_m[(size_t)rep & (W12_OOC_SLOTS - 1u)];
+        mstr_scope {
+            mstr out = mstr_replace_all(s, from, to);
+            acc += mstr_len(out) + (size_t)(unsigned char)mstr_ptr(&out)[0];
+        }
+    }
+    return acc;
+}
+
+/* ================= W13: UTF-8 validation, counting, and slicing ================= */
+static char g_w13_ascii_sso[24];
+static char g_w13_ascii_1k[1025];
+static char g_w13_ascii_16k[16385];
+static char g_w13_mb_sso[24];
+static char g_w13_mb_1k[1025];
+static char g_w13_mb_16k[16385];
+static mstr g_w13_ascii_sso_m, g_w13_ascii_1k_m, g_w13_ascii_16k_m;
+static mstr g_w13_mb_sso_m, g_w13_mb_1k_m, g_w13_mb_16k_m;
+
+static void fill_utf8_mb(char *dst, size_t cap)
+{
+    static const char seqs[][5] = {
+        "a", "\xC3\xA9", "\xE2\x82\xAC", "\xF0\x9F\x9A\x80"
+    };
+    static const size_t lens[4] = {1u, 2u, 3u, 4u};
+    size_t pos = 0, idx = 0;
+    while (pos < cap) {
+        size_t l = lens[idx & 3u];
+        if (pos + l > cap) break;
+        memcpy(dst + pos, seqs[idx & 3u], l);
+        pos += l;
+        idx++;
+    }
+    while (pos < cap) dst[pos++] = 'x';
+    dst[cap] = 0;
+}
+
+static void build_w13(void)
+{
+    size_t i;
+    memcpy(g_w13_ascii_sso, "hello utf-8 world!!", 20u);
+    g_w13_ascii_sso_m = mstr_from(g_w13_ascii_sso);
+    for (i = 0; i < 1024u; i++) g_w13_ascii_1k[i] = (char)('a' + (i % 26u));
+    g_w13_ascii_1k[1024] = 0;
+    g_w13_ascii_1k_m = mstr_from(g_w13_ascii_1k);
+    for (i = 0; i < 16384u; i++) g_w13_ascii_16k[i] = (char)('a' + (i % 26u));
+    g_w13_ascii_16k[16384] = 0;
+    g_w13_ascii_16k_m = mstr_from(g_w13_ascii_16k);
+
+    fill_utf8_mb(g_w13_mb_sso, 20u);
+    g_w13_mb_sso_m = mstr_from(g_w13_mb_sso);
+    fill_utf8_mb(g_w13_mb_1k, 1024u);
+    g_w13_mb_1k_m = mstr_from(g_w13_mb_1k);
+    fill_utf8_mb(g_w13_mb_16k, 16384u);
+    g_w13_mb_16k_m = mstr_from(g_w13_mb_16k);
+}
+
+static int w13_ref_u8_valid(const unsigned char *s, size_t n)
+{
+    size_t i = 0;
+    while (i < n) {
+        unsigned c = s[i];
+        if (c <= 0x7Fu) { i++; continue; }
+        if (c >= 0xC2u && c <= 0xDFu) {
+            if (i + 1u < n && (s[i + 1u] & 0xC0u) == 0x80u) { i += 2u; continue; }
+            return 0;
+        }
+        if (c == 0xE0u) {
+            if (i + 2u < n && s[i + 1u] >= 0xA0u && s[i + 1u] <= 0xBFu && (s[i + 2u] & 0xC0u) == 0x80u) { i += 3u; continue; }
+            return 0;
+        }
+        if ((c >= 0xE1u && c <= 0xECu) || c == 0xEEu || c == 0xEFu) {
+            if (i + 2u < n && (s[i + 1u] & 0xC0u) == 0x80u && (s[i + 2u] & 0xC0u) == 0x80u) { i += 3u; continue; }
+            return 0;
+        }
+        if (c == 0xEDu) {
+            if (i + 2u < n && s[i + 1u] >= 0x80u && s[i + 1u] <= 0x9Fu && (s[i + 2u] & 0xC0u) == 0x80u) { i += 3u; continue; }
+            return 0;
+        }
+        if (c == 0xF0u) {
+            if (i + 3u < n && s[i + 1u] >= 0x90u && s[i + 1u] <= 0xBFu && (s[i + 2u] & 0xC0u) == 0x80u && (s[i + 3u] & 0xC0u) == 0x80u) { i += 4u; continue; }
+            return 0;
+        }
+        if (c >= 0xF1u && c <= 0xF3u) {
+            if (i + 3u < n && (s[i + 1u] & 0xC0u) == 0x80u && (s[i + 2u] & 0xC0u) == 0x80u && (s[i + 3u] & 0xC0u) == 0x80u) { i += 4u; continue; }
+            return 0;
+        }
+        if (c == 0xF4u) {
+            if (i + 3u < n && s[i + 1u] >= 0x80u && s[i + 1u] <= 0x8Fu && (s[i + 2u] & 0xC0u) == 0x80u && (s[i + 3u] & 0xC0u) == 0x80u) { i += 4u; continue; }
+            return 0;
+        }
+        return 0;
+    }
+    return 1;
+}
+
+static size_t w13_scalar_valid(mstr s, long iters)
+{
+    const unsigned char *p = (const unsigned char *)mstr_ptr(&s);
+    size_t n = mstr_len(s), acc = 0;
+    long rep;
+    for (rep = 0; rep < iters; rep++) acc += (size_t)w13_ref_u8_valid(p, n);
+    return acc;
+}
+
+static size_t w13_mstr_valid(mstr s, long iters)
+{
+    size_t acc = 0;
+    long rep;
+    for (rep = 0; rep < iters; rep++) acc += (size_t)mstr_u8_valid(s);
+    return acc;
+}
+
+static size_t w13_scalar_count(mstr s, long iters)
+{
+    const unsigned char *p = (const unsigned char *)mstr_ptr(&s);
+    size_t n = mstr_len(s), acc = 0;
+    long rep;
+    for (rep = 0; rep < iters; rep++) {
+        size_t i, c = 0;
+        for (i = 0; i < n; i++) c += ((p[i] & 0xC0u) != 0x80u);
+        acc += c;
+    }
+    return acc;
+}
+
+static size_t w13_mstr_count(mstr s, long iters)
+{
+    size_t acc = 0;
+    long rep;
+    for (rep = 0; rep < iters; rep++) acc += mstr_u8_count(s);
+    return acc;
+}
+
+static size_t w13_ascii_valid_sso_sc(long iters) { return w13_scalar_valid(g_w13_ascii_sso_m, iters); }
+static size_t w13_ascii_valid_sso_m(long iters) { return w13_mstr_valid(g_w13_ascii_sso_m, iters); }
+static size_t w13_ascii_valid_1k_sc(long iters) { return w13_scalar_valid(g_w13_ascii_1k_m, iters); }
+static size_t w13_ascii_valid_1k_m(long iters) { return w13_mstr_valid(g_w13_ascii_1k_m, iters); }
+static size_t w13_ascii_valid_16k_sc(long iters) { return w13_scalar_valid(g_w13_ascii_16k_m, iters); }
+static size_t w13_ascii_valid_16k_m(long iters) { return w13_mstr_valid(g_w13_ascii_16k_m, iters); }
+static size_t w13_mb_valid_sso_sc(long iters) { return w13_scalar_valid(g_w13_mb_sso_m, iters); }
+static size_t w13_mb_valid_sso_m(long iters) { return w13_mstr_valid(g_w13_mb_sso_m, iters); }
+static size_t w13_mb_valid_1k_sc(long iters) { return w13_scalar_valid(g_w13_mb_1k_m, iters); }
+static size_t w13_mb_valid_1k_m(long iters) { return w13_mstr_valid(g_w13_mb_1k_m, iters); }
+static size_t w13_mb_valid_16k_sc(long iters) { return w13_scalar_valid(g_w13_mb_16k_m, iters); }
+static size_t w13_mb_valid_16k_m(long iters) { return w13_mstr_valid(g_w13_mb_16k_m, iters); }
+static size_t w13_ascii_count_1k_sc(long iters) { return w13_scalar_count(g_w13_ascii_1k_m, iters); }
+static size_t w13_ascii_count_1k_m(long iters) { return w13_mstr_count(g_w13_ascii_1k_m, iters); }
+static size_t w13_mb_count_1k_sc(long iters) { return w13_scalar_count(g_w13_mb_1k_m, iters); }
+static size_t w13_mb_count_1k_m(long iters) { return w13_mstr_count(g_w13_mb_1k_m, iters); }
+static size_t w13_mb_count_16k_sc(long iters) { return w13_scalar_count(g_w13_mb_16k_m, iters); }
+static size_t w13_mb_count_16k_m(long iters) { return w13_mstr_count(g_w13_mb_16k_m, iters); }
+
 /* ================= harness ================= */
 typedef size_t (*w1_fn)(const char *, char *, size_t);
 typedef size_t (*w2_fn)(const char *);
@@ -1128,18 +1461,17 @@ static void print_w3(const w3_row *rows, int n, int md)
     }
 }
 
-static w3_row run_w4(const char *name, w3_fn f_old, w3_fn f_new)
+static w3_row run_w4_n(const char *name, w3_fn f_old, w3_fn f_new, long iters)
 {
     w3_row r;
-    const long iters = 200000;
     double best_old = 1e30, best_new = 1e30;
     int rep;
     if (f_old(4) != f_new(4)) {
         fprintf(stderr, "W4 mismatch in %s (%zu vs %zu)\n", name, f_old(4), f_new(4));
         exit(1);
     }
-    g_sink += f_old(10000);
-    g_sink += f_new(10000);
+    g_sink += f_old(iters / 20 > 0 ? iters / 20 : 1);
+    g_sink += f_new(iters / 20 > 0 ? iters / 20 : 1);
     for (rep = 0; rep < 5; rep++) {
         double t0 = now_ns(), t1;
         g_sink += f_old(iters);
@@ -1155,6 +1487,11 @@ static w3_row run_w4(const char *name, w3_fn f_old, w3_fn f_new)
     r.val_ns = best_old;
     r.ptr_ns = best_new;
     return r;
+}
+
+static w3_row run_w4(const char *name, w3_fn f_old, w3_fn f_new)
+{
+    return run_w4_n(name, f_old, f_new, 200000);
 }
 
 static void print_w4(const w3_row *rows, int n, int md)
@@ -1301,6 +1638,42 @@ static void print_w11(const w3_row *rows, int n, int md)
     }
 }
 
+static void print_w12(const w3_row *rows, int n, int md)
+{
+    int i;
+    if (md) {
+        printf("\n### W12: multi-KB and out-of-cache (scalar vs mstr SIMD)\n\n"
+               "| workload | scalar (ns/op) | mstr (ns/op) | speedup |\n|---|---:|---:|---:|\n");
+        for (i = 0; i < n; i++)
+            printf("| %s | %.1f | %.1f | %.2fx |\n", rows[i].name, rows[i].val_ns, rows[i].ptr_ns,
+                   rows[i].val_ns / rows[i].ptr_ns);
+    } else {
+        printf("\nW12: multi-KB and out-of-cache (scalar vs mstr SIMD)\n%-26s %12s %12s %10s\n",
+               "workload", "scalar ns", "mstr ns", "speedup");
+        for (i = 0; i < n; i++)
+            printf("%-26s %12.1f %12.1f %9.2fx\n", rows[i].name, rows[i].val_ns, rows[i].ptr_ns,
+                   rows[i].val_ns / rows[i].ptr_ns);
+    }
+}
+
+static void print_w13(const w3_row *rows, int n, int md)
+{
+    int i;
+    if (md) {
+        printf("\n### W13: UTF-8 validation and counting (scalar vs mstr)\n\n"
+               "| workload | scalar (ns/op) | mstr (ns/op) | speedup |\n|---|---:|---:|---:|\n");
+        for (i = 0; i < n; i++)
+            printf("| %s | %.1f | %.1f | %.2fx |\n", rows[i].name, rows[i].val_ns, rows[i].ptr_ns,
+                   rows[i].val_ns / rows[i].ptr_ns);
+    } else {
+        printf("\nW13: UTF-8 validation and counting (scalar vs mstr)\n%-26s %12s %12s %10s\n",
+               "workload", "scalar ns", "mstr ns", "speedup");
+        for (i = 0; i < n; i++)
+            printf("%-26s %12.1f %12.1f %9.2fx\n", rows[i].name, rows[i].val_ns, rows[i].ptr_ns,
+                   rows[i].val_ns / rows[i].ptr_ns);
+    }
+}
+
 static void print_rows(const char *title, const row *rows, int n, int md, int with_retained)
 {
     int i;
@@ -1326,7 +1699,7 @@ int main(int argc, char **argv)
     char ref[512], got[512];
     size_t rn, gn, i;
     row r1[6], r2[6];
-    w3_row r3[6], r4[7], r5[6], r6[4], r7[4], r8[4], r9[4], r10[4], r11[4];
+    w3_row r3[6], r4[7], r5[6], r6[4], r7[4], r8[4], r9[4], r10[4], r11[4], r12[8], r13[9];
     w1_fn f1[6] = {w1_malloc_steps, w1_malloc_fused, w1_sds, w1_mstr_nested, w1_mstr_pipe, w1_mstr_fused};
     w2_fn f2[6] = {w2_mstr_each, w2_mstr_each_prebuilt, w2_mstr_split, w2_sds, w2_malloc_dup, w2_malloc_scan};
 
@@ -1343,6 +1716,8 @@ int main(int argc, char **argv)
     build_w9();
     build_w10();
     build_w11();
+    build_w12();
+    build_w13();
 
     /* all implementations must agree before anything is timed */
     rn = w1_malloc_fused(W1_IN, ref, sizeof ref);
@@ -1420,5 +1795,25 @@ int main(int argc, char **argv)
     r11[2] = run_w4("replace_1b: 1 match (1KB)", w11_one_scalar, w11_one_simd);
     r11[3] = run_w4("replace_1b: many (1KB)", w11_many_scalar, w11_many_simd);
     print_w11(r11, 4, md);
+    r12[0] = run_w4_n("upper: 16KB", w12_16k_upper_scalar, w12_16k_upper_simd, 20000);
+    r12[1] = run_w4_n("upper: 64KB", w12_64k_upper_scalar, w12_64k_upper_simd, 5000);
+    r12[2] = run_w4_n("replace_1b: 16KB", w12_16k_repl_scalar, w12_16k_repl_simd, 20000);
+    r12[3] = run_w4_n("replace_1b: 64KB", w12_64k_repl_scalar, w12_64k_repl_simd, 5000);
+    r12[4] = run_w4_n("fused: 16KB", w12_16k_fused_scalar, w12_16k_fused_simd, 20000);
+    r12[5] = run_w4_n("fused: 64KB", w12_64k_fused_scalar, w12_64k_fused_simd, 5000);
+    r12[6] = run_w4_n("upper: OOC (32MB ring)", w12_ooc_upper_scalar, w12_ooc_upper_simd, 20000);
+    r12[7] = run_w4_n("replace_1b: OOC (32MB ring)", w12_ooc_repl_scalar, w12_ooc_repl_simd, 20000);
+    print_w12(r12, 8, md);
+    r13[0] = run_w4("u8_valid: ASCII SSO (19B)", w13_ascii_valid_sso_sc, w13_ascii_valid_sso_m);
+    r13[1] = run_w4("u8_valid: ASCII (1KB)", w13_ascii_valid_1k_sc, w13_ascii_valid_1k_m);
+    r13[2] = run_w4_n("u8_valid: ASCII (16KB)", w13_ascii_valid_16k_sc, w13_ascii_valid_16k_m, 20000);
+    r13[3] = run_w4("u8_valid: multibyte SSO (20B)", w13_mb_valid_sso_sc, w13_mb_valid_sso_m);
+    r13[4] = run_w4("u8_valid: multibyte (1KB)", w13_mb_valid_1k_sc, w13_mb_valid_1k_m);
+    r13[5] = run_w4_n("u8_valid: multibyte (16KB)", w13_mb_valid_16k_sc, w13_mb_valid_16k_m, 20000);
+    r13[6] = run_w4("u8_count: ASCII (1KB)", w13_ascii_count_1k_sc, w13_ascii_count_1k_m);
+    r13[7] = run_w4("u8_count: multibyte (1KB)", w13_mb_count_1k_sc, w13_mb_count_1k_m);
+    r13[8] = run_w4_n("u8_count: multibyte (16KB)", w13_mb_count_16k_sc, w13_mb_count_16k_m, 20000);
+    print_w13(r13, 9, md);
+    free(g_w12_ooc_buf);
     return g_sink == 0;
 }

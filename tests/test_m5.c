@@ -331,13 +331,14 @@ static mstr apply(mstr v, const step *s)
  * discards all arena data allocated after the mark except the live value. */
 static void test_pipe_property(void)
 {
-    static char sbuf[200];
+    static char sbuf[4096];
     static const char alpha[] = {'a', 'b', 'A', 'B', ' ', ' ', '\t', '\0', 'z'};
     int it;
-    for (it = 0; it < 30000; it++) mstr_scope {
+    for (it = 0; it < 10000; it++) mstr_scope {
         step st[6];
         mstr want[6];
-        size_t n = (size_t)(rnd() % 150), i, nsteps = 1 + (size_t)(rnd() % 6), k;
+        size_t n = (it % 4 == 0) ? (size_t)(rnd() % sizeof sbuf) : (size_t)(rnd() % 256u);
+        size_t i, nsteps = 1 + (size_t)(rnd() % 6), k;
         mstr in, nested, cur;
         mstr_pipe_t p;
         for (i = 0; i < n; i++) sbuf[i] = alpha[rnd() % sizeof alpha];
@@ -346,15 +347,15 @@ static void test_pipe_property(void)
         for (k = 0; k < nsteps; k++) {
             memset(&st[k], 0, sizeof st[k]);
             st[k].kind = (int)(rnd() % 10);
-            st[k].a = mstr_from_n(sbuf + (rnd() % 8), (size_t)(rnd() % 3));
-            st[k].b = mstr_from_n(sbuf + (rnd() % 8), (size_t)(rnd() % 30));
+            st[k].a = mstr_from_n(sbuf + (rnd() % 8), (size_t)(rnd() % 5));
+            st[k].b = mstr_from_n(sbuf + (rnd() % 8), (size_t)(rnd() % 64));
             st[k].i = (size_t)(rnd() % 3);
             if (st[k].kind == 9) { /* slice within the CURRENT length */
                 size_t len = mstr_len(nested);
                 st[k].i = len ? (size_t)(rnd() % (len + 1)) : 0;
                 st[k].j = st[k].i + (len - st[k].i ? (size_t)(rnd() % (len - st[k].i + 1)) : 0);
             }
-            if (st[k].kind == 8 && mstr_len(nested) > 60) st[k].kind = 3;
+            if (st[k].kind == 8 && mstr_len(nested) > 2048u) st[k].kind = 3;
             nested = apply(nested, &st[k]);
             want[k] = nested;
         }

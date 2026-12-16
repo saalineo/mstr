@@ -1119,12 +1119,13 @@ static inline uint64_t swar_case_replace_word_(uint64_t w, mstr_ascii_case mode,
                                                unsigned char f, uint64_t vt)
 {
     uint64_t v1 = w;
-    uint64_t eq, mask;
+    uint64_t z, eq, mask;
     if (mode != MSTR_ASCII_KEEP) {
         unsigned char lo = (mode == MSTR_ASCII_UPPER) ? (unsigned char)'a' : (unsigned char)'A';
         v1 = swar_casemap_word_(w, lo);
     }
-    eq = swar_eq_mask64_(v1, f);
+    z = v1 ^ swar_splat64_(f);
+    eq = ~(((z & 0x7F7F7F7F7F7F7F7FULL) + 0x7F7F7F7F7F7F7F7FULL) | z | 0x7F7F7F7F7F7F7F7FULL);
     mask = (eq >> 7) * 0xFFull;
     return v1 ^ ((v1 ^ vt) & mask);
 }

@@ -1273,6 +1273,227 @@ static void test_replace_byte_simd(void)
     }
 }
 
+static unsigned char ref_case_char_(unsigned char c, mstr_ascii_case mode)
+{
+    if (mode == MSTR_ASCII_UPPER && c >= 'a' && c <= 'z') return (unsigned char)(c - 32u);
+    if (mode == MSTR_ASCII_LOWER && c >= 'A' && c <= 'Z') return (unsigned char)(c + 32u);
+    return c;
+}
+
+static int ref_is_ws_(unsigned char c)
+{
+    return c == ' ' || (c >= '\t' && c <= '\r');
+}
+
+static void check_trim_case_replace_ref_(mstr s, mstr_ascii_case mode, mstr from, mstr to)
+{
+    const char *sp = mstr_ptr(&s), *fp = mstr_ptr(&from), *tp = mstr_ptr(&to);
+    size_t sl = mstr_len(s), fl = mstr_len(from), tl = mstr_len(to);
+    size_t b = 0, e = sl, n, i, o = 0;
+    char *cased, *ref;
+    mstr got;
+
+    while (b < e && ref_is_ws_((unsigned char)sp[b])) b++;
+    while (e > b && ref_is_ws_((unsigned char)sp[e - 1u])) e--;
+    n = e - b;
+
+    cased = (char *)malloc(n + 1u);
+    ref = (char *)malloc(n * (tl > 1u ? tl : 1u) + 1u);
+    CHECK(cased != NULL && ref != NULL);
+    for (i = 0; i < n; i++) cased[i] = (char)ref_case_char_((unsigned char)sp[b + i], mode);
+    for (i = 0; i < n;) {
+        if (fl > 0u && i + fl <= n && memcmp(cased + i, fp, fl) == 0) {
+            if (tl > 0u) { memcpy(ref + o, tp, tl); o += tl; }
+            i += fl;
+        } else {
+            ref[o++] = cased[i++];
+        }
+    }
+    got = mstr_trim_case_replace_all(s, mode, from, to);
+    CHECK(mstr_len(got) == o);
+    CHECK(o == 0u || memcmp(mstr_ptr(&got), ref, o) == 0);
+    free(cased);
+    free(ref);
+}
+
+static void check_len_ops_(const char *buf, size_t len)
+{
+    mstr_scope {
+        mstr s = mstr_from_n(buf, len);
+        mstr f1 = mstr_from(","), t1 = mstr_from(";");
+        mstr f3 = mstr_from("AB,"), t5 = mstr_from("xy123"), t0 = mstr_empty();
+        size_t b = 0, e = len, i;
+
+        while (b < e && ref_is_ws_((unsigned char)buf[b])) b++;
+        while (e > b && ref_is_ws_((unsigned char)buf[e - 1u])) e--;
+        mstr tr = mstr_trim(s);
+        CHECK(mstr_len(tr) == e - b);
+        CHECK(e == b || memcmp(mstr_ptr(&tr), buf + b, e - b) == 0);
+
+        mstr up = mstr_upper(s);
+        CHECK(mstr_len(up) == len);
+        for (i = 0; i < len; i++) {
+            CHECK((unsigned char)mstr_ptr(&up)[i] == ref_case_char_((unsigned char)buf[i], MSTR_ASCII_UPPER));
+        }
+
+        check_trim_case_replace_ref_(s, MSTR_ASCII_UPPER, f1, t1);
+        check_trim_case_replace_ref_(s, MSTR_ASCII_LOWER, f3, t5);
+        check_trim_case_replace_ref_(s, MSTR_ASCII_KEEP, f3, t0);
+    }
+}
+
+static void test_boundary_sweeps_0_25_and_15_66(void)
+{
+    char buf[128];
+    size_t len, i;
+
+    for (len = 0u; len <= 25u; len++) {
+        for (i = 0; i < len; i++) {
+            if (i == 0 || i + 1u == len) buf[i] = ' ';
+            else if (i % 5u == 0u) buf[i] = ',';
+            else buf[i] = (i & 1u) ? 'a' : 'B';
+        }
+        check_len_ops_(buf, len);
+    }
+
+    for (len = 15u; len <= 66u; len++) {
+        for (i = 0; i < len; i++) {
+            if (i < 2u || i + 2u >= len) buf[i] = '\t';
+            else if (i % 7u == 0u) buf[i] = ',';
+            else buf[i] = (i % 3u == 0u) ? 'A' : 'b';
+        }
+        check_len_ops_(buf, len);
+    }
+}
+
+static void test_large_boundaries_16k_32k_64k(void)
+{
+    static const size_t bases[3] = {16384u, 32768u, 65536u};
+    static const int deltas[9] = {-65, -33, -17, -1, 0, 1, 17, 33, 65};
+    size_t bi, di;
+
+    for (bi = 0; bi < 3u; bi++) {
+        for (di = 0; di < 9u; di++) {
+            size_t len = (size_t)((ptrdiff_t)bases[bi] + deltas[di]);
+            char *buf = (char *)malloc(len);
+            size_t i;
+            CHECK(buf != NULL);
+            for (i = 0; i < len; i++) {
+                if (i < 19u || i >= len - 19u) buf[i] = ' ';
+                else if (i % 29u == 0u) buf[i] = ',';
+                else buf[i] = (i & 1u) ? 'a' : 'B';
+            }
+            check_len_ops_(buf, len);
+            mstr_scope {
+                mstr s = mstr_from_n(buf, len);
+                CHECK(mstr_u8_valid(s) == 1);
+                CHECK(mstr_u8_count(s) == len);
+            }
+            free(buf);
+        }
+    }
+}
+
+static void test_multibyte_replace_and_overlap_tile_boundaries(void)
+{
+    static const size_t cuts[6] = {16u, 32u, 64u, 16384u, 32768u, 65536u};
+    size_t ci;
+
+    for (ci = 0; ci < 6u; ci++) {
+        size_t cut = cuts[ci];
+        size_t len = cut + 96u;
+        char *buf = (char *)malloc(len);
+        size_t i;
+        CHECK(buf != NULL);
+        for (i = 0; i < len; i++) buf[i] = (char)('a' + (i % 13u));
+
+        /* Place multi-byte patterns straddling cut - 2..cut + 2 */
+        if (cut >= 4u) memcpy(buf + cut - 2u, "WXYZ", 4u);
+        if (cut >= 32u) memcpy(buf + cut - 3u, "WXYZW", 5u);
+        memcpy(buf + 1u, "WXYZ", 4u);
+        memcpy(buf + len - 6u, "WXYZ", 4u);
+
+        mstr_scope {
+            mstr base = mstr_from_n(buf, len);
+            mstr s_sub = mstr_slice(base, 0u, len);
+            /* Overlapping s, from, and to views into the same base mstr */
+            mstr from_ov = mstr_slice(base, 1u, 5u);      /* "WXYZ" (fl == 4 > 1) */
+            mstr to_ov = mstr_slice(base, 2u, 7u);        /* "XYZ.." (tl == 5 != fl) */
+            mstr to_eq = mstr_slice(base, cut - 2u, cut + 2u); /* tl == 4 == fl */
+            mstr to_short = mstr_slice(base, 1u, 3u);     /* tl == 2 < fl */
+
+            check_trim_case_replace_ref_(s_sub, MSTR_ASCII_KEEP, from_ov, to_ov);
+            check_trim_case_replace_ref_(s_sub, MSTR_ASCII_UPPER, from_ov, to_eq);
+            check_trim_case_replace_ref_(s_sub, MSTR_ASCII_LOWER, from_ov, to_short);
+            check_trim_case_replace_ref_(s_sub, MSTR_ASCII_KEEP, from_ov, mstr_empty());
+
+            /* Also verify mstr_replace_all with overlapping views and fl > 1 */
+            mstr r1 = mstr_replace_all(s_sub, from_ov, to_ov);
+            mstr r2 = mstr_trim_case_replace_all(s_sub, MSTR_ASCII_KEEP, from_ov, to_ov);
+            CHECK(mstr_eq(r1, r2));
+        }
+        free(buf);
+    }
+}
+
+static int ref_u8_valid_bytes_(const unsigned char *s, size_t n)
+{
+    size_t i = 0;
+    while (i < n) {
+        unsigned c = s[i];
+        if (c <= 0x7Fu) { i++; continue; }
+        if (c >= 0xC2u && c <= 0xDFu) { if (i + 1u < n && (s[i + 1u] & 0xC0u) == 0x80u) { i += 2u; continue; } return 0; }
+        if (c == 0xE0u) { if (i + 2u < n && s[i + 1u] >= 0xA0u && s[i + 1u] <= 0xBFu && (s[i + 2u] & 0xC0u) == 0x80u) { i += 3u; continue; } return 0; }
+        if ((c >= 0xE1u && c <= 0xECu) || c == 0xEEu || c == 0xEFu) { if (i + 2u < n && (s[i + 1u] & 0xC0u) == 0x80u && (s[i + 2u] & 0xC0u) == 0x80u) { i += 3u; continue; } return 0; }
+        if (c == 0xEDu) { if (i + 2u < n && s[i + 1u] >= 0x80u && s[i + 1u] <= 0x9Fu && (s[i + 2u] & 0xC0u) == 0x80u) { i += 3u; continue; } return 0; }
+        if (c == 0xF0u) { if (i + 3u < n && s[i + 1u] >= 0x90u && s[i + 1u] <= 0xBFu && (s[i + 2u] & 0xC0u) == 0x80u && (s[i + 3u] & 0xC0u) == 0x80u) { i += 4u; continue; } return 0; }
+        if (c >= 0xF1u && c <= 0xF3u) { if (i + 3u < n && (s[i + 1u] & 0xC0u) == 0x80u && (s[i + 2u] & 0xC0u) == 0x80u && (s[i + 3u] & 0xC0u) == 0x80u) { i += 4u; continue; } return 0; }
+        if (c == 0xF4u) { if (i + 3u < n && s[i + 1u] >= 0x80u && s[i + 1u] <= 0x8Fu && (s[i + 2u] & 0xC0u) == 0x80u && (s[i + 3u] & 0xC0u) == 0x80u) { i += 4u; continue; } return 0; }
+        return 0;
+    }
+    return 1;
+}
+
+static void test_utf8_crossing_block_boundaries(void)
+{
+    static const size_t cuts[6] = {16u, 32u, 64u, 16384u, 32768u, 65536u};
+    static const char *seqs[3] = {"\xC3\xA9", "\xE2\x82\xAC", "\xF0\x9F\x9A\x80"};
+    static const size_t slens[3] = {2u, 3u, 4u};
+    size_t ci, si, off;
+
+    for (ci = 0; ci < 6u; ci++) {
+        size_t cut = cuts[ci];
+        size_t len = cut + 64u;
+        char *buf = (char *)malloc(len);
+        CHECK(buf != NULL);
+
+        for (si = 0; si < 3u; si++) {
+            size_t sl = slens[si];
+            for (off = 1u; off < sl; off++) {
+                memset(buf, 'a', len);
+                memcpy(buf + cut - off, seqs[si], sl);
+                mstr_scope {
+                    mstr s = mstr_from_n(buf, len);
+                    size_t expected_units = len - sl + 1u;
+                    CHECK(mstr_u8_valid(s) == 1);
+                    CHECK(mstr_u8_count(s) == expected_units);
+                    mstr slc = mstr_u8_slice(s, cut - off, cut - off + 1u);
+                    CHECK(mstr_len(slc) == sl && memcmp(mstr_ptr(&slc), seqs[si], sl) == 0);
+                }
+
+                /* Also corrupt one continuation byte across the boundary -> invalid */
+                buf[cut] = 'Z';
+                mstr_scope {
+                    mstr s = mstr_from_n(buf, len);
+                    CHECK(mstr_u8_valid(s) == ref_u8_valid_bytes_((const unsigned char *)buf, len));
+                    CHECK(mstr_u8_valid(s) == 0);
+                }
+            }
+        }
+        free(buf);
+    }
+}
+
 int main(void)
 {
     test_bit_helpers();
@@ -1288,6 +1509,10 @@ int main(void)
     test_raw_rfind_simd();
     test_trim_case_replace_1b_simd();
     test_replace_byte_simd();
+    test_boundary_sweeps_0_25_and_15_66();
+    test_large_boundaries_16k_32k_64k();
+    test_multibyte_replace_and_overlap_tile_boundaries();
+    test_utf8_crossing_block_boundaries();
     printf("simd_enabled=%d little_endian=%d: %d checks, %d failed\n",
            mstr_test_simd_enabled_(), mstr_test_little_endian_(), g_run, g_fail);
     return g_fail != 0;
