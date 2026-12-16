@@ -950,6 +950,78 @@ static size_t w10_p16_simd(long iters) { return w10_mstr_rfind(g_w10_hay_m, g_w1
 static size_t w10_pabs_scalar(long iters) { return w10_scalar_rfind(g_w10_hay_m, g_w10_pabs, iters); }
 static size_t w10_pabs_simd(long iters) { return w10_mstr_rfind(g_w10_hay_m, g_w10_pabs, iters); }
 
+/* ================= W11: mstr_replace_all (fl==1, tl==1: scalar vs SIMD) ================= */
+static char g_w11_sso[24];
+static char g_w11_nomatch[1025];
+static char g_w11_one[1025];
+static char g_w11_many[1025];
+static mstr g_w11_sso_m, g_w11_nomatch_m, g_w11_one_m, g_w11_many_m;
+
+static void build_w11(void)
+{
+    size_t i;
+    memcpy(g_w11_sso, "a,b,c,d,e,f,g,h,i,j", 20u);
+    g_w11_sso_m = mstr_from(g_w11_sso);
+
+    memset(g_w11_nomatch, 'x', 1024u);
+    g_w11_nomatch[1024] = 0;
+    g_w11_nomatch_m = mstr_from(g_w11_nomatch);
+
+    memset(g_w11_one, 'x', 1024u);
+    g_w11_one[512] = ',';
+    g_w11_one[1024] = 0;
+    g_w11_one_m = mstr_from(g_w11_one);
+
+    for (i = 0; i < 1024u; i++) g_w11_many[i] = (i % 8u == 0u) ? ',' : (char)('a' + (i % 26u));
+    g_w11_many[1024] = 0;
+    g_w11_many_m = mstr_from(g_w11_many);
+}
+
+static size_t w11_scalar_replace_1b(mstr s, char f, char t, long iters)
+{
+    const char *sp = mstr_ptr(&s);
+    size_t sl = mstr_len(s), acc = 0;
+    long rep;
+    for (rep = 0; rep < iters; rep++) {
+        mstr_scope {
+            size_t k, count = 0;
+            for (k = 0; k < sl; k++) count += (sp[k] == f);
+            if (count == 0) {
+                acc += mstr_len(s) + (size_t)(unsigned char)sp[0];
+            } else {
+                mstr out = mstr_from_n(sp, sl);
+                char *d = (char *)mstr_ptr(&out);
+                for (k = 0; k < sl; k++) d[k] = (sp[k] == f) ? t : sp[k];
+                acc += mstr_len(out) + (size_t)(unsigned char)d[0];
+            }
+        }
+    }
+    return acc;
+}
+
+static size_t w11_simd_replace_1b(mstr s, long iters)
+{
+    mstr from = mstr_from(","), to = mstr_from(";");
+    size_t acc = 0;
+    long rep;
+    for (rep = 0; rep < iters; rep++) {
+        mstr_scope {
+            mstr out = mstr_replace_all(s, from, to);
+            acc += mstr_len(out) + (size_t)(unsigned char)mstr_ptr(&out)[0];
+        }
+    }
+    return acc;
+}
+
+static size_t w11_sso_scalar(long iters) { return w11_scalar_replace_1b(g_w11_sso_m, ',', ';', iters); }
+static size_t w11_sso_simd(long iters) { return w11_simd_replace_1b(g_w11_sso_m, iters); }
+static size_t w11_nomatch_scalar(long iters) { return w11_scalar_replace_1b(g_w11_nomatch_m, ',', ';', iters); }
+static size_t w11_nomatch_simd(long iters) { return w11_simd_replace_1b(g_w11_nomatch_m, iters); }
+static size_t w11_one_scalar(long iters) { return w11_scalar_replace_1b(g_w11_one_m, ',', ';', iters); }
+static size_t w11_one_simd(long iters) { return w11_simd_replace_1b(g_w11_one_m, iters); }
+static size_t w11_many_scalar(long iters) { return w11_scalar_replace_1b(g_w11_many_m, ',', ';', iters); }
+static size_t w11_many_simd(long iters) { return w11_simd_replace_1b(g_w11_many_m, iters); }
+
 /* ================= harness ================= */
 typedef size_t (*w1_fn)(const char *, char *, size_t);
 typedef size_t (*w2_fn)(const char *);
@@ -1211,6 +1283,24 @@ static void print_w10(const w3_row *rows, int n, int md)
     }
 }
 
+static void print_w11(const w3_row *rows, int n, int md)
+{
+    int i;
+    if (md) {
+        printf("\n### W11: mstr_replace_all (fl==1, tl==1: scalar vs SIMD)\n\n"
+               "| workload | scalar (ns/op) | mstr_replace_all (ns/op) | speedup |\n|---|---:|---:|---:|\n");
+        for (i = 0; i < n; i++)
+            printf("| %s | %.1f | %.1f | %.2fx |\n", rows[i].name, rows[i].val_ns, rows[i].ptr_ns,
+                   rows[i].val_ns / rows[i].ptr_ns);
+    } else {
+        printf("\nW11: mstr_replace_all (fl==1, tl==1: scalar vs SIMD)\n%-26s %12s %16s %10s\n",
+               "workload", "scalar ns", "replace_all ns", "speedup");
+        for (i = 0; i < n; i++)
+            printf("%-26s %12.1f %16.1f %9.2fx\n", rows[i].name, rows[i].val_ns, rows[i].ptr_ns,
+                   rows[i].val_ns / rows[i].ptr_ns);
+    }
+}
+
 static void print_rows(const char *title, const row *rows, int n, int md, int with_retained)
 {
     int i;
@@ -1236,7 +1326,7 @@ int main(int argc, char **argv)
     char ref[512], got[512];
     size_t rn, gn, i;
     row r1[6], r2[6];
-    w3_row r3[6], r4[7], r5[6], r6[4], r7[4], r8[4], r9[4], r10[4];
+    w3_row r3[6], r4[7], r5[6], r6[4], r7[4], r8[4], r9[4], r10[4], r11[4];
     w1_fn f1[6] = {w1_malloc_steps, w1_malloc_fused, w1_sds, w1_mstr_nested, w1_mstr_pipe, w1_mstr_fused};
     w2_fn f2[6] = {w2_mstr_each, w2_mstr_each_prebuilt, w2_mstr_split, w2_sds, w2_malloc_dup, w2_malloc_scan};
 
@@ -1252,6 +1342,7 @@ int main(int argc, char **argv)
     build_w8();
     build_w9();
     build_w10();
+    build_w11();
 
     /* all implementations must agree before anything is timed */
     rn = w1_malloc_fused(W1_IN, ref, sizeof ref);
@@ -1324,5 +1415,10 @@ int main(int argc, char **argv)
     r10[2] = run_w4("rfind: 16B in 1KB", w10_p16_scalar, w10_p16_simd);
     r10[3] = run_w4("rfind: absent 16B in 1KB", w10_pabs_scalar, w10_pabs_simd);
     print_w10(r10, 4, md);
+    r11[0] = run_w4("replace_1b: SSO (20B)", w11_sso_scalar, w11_sso_simd);
+    r11[1] = run_w4("replace_1b: no match (1KB)", w11_nomatch_scalar, w11_nomatch_simd);
+    r11[2] = run_w4("replace_1b: 1 match (1KB)", w11_one_scalar, w11_one_simd);
+    r11[3] = run_w4("replace_1b: many (1KB)", w11_many_scalar, w11_many_simd);
+    print_w11(r11, 4, md);
     return g_sink == 0;
 }

@@ -869,6 +869,63 @@ static inline size_t simd_count_byte_(const char *p, size_t len, unsigned char c
     return count + simd_count_byte_scalar_(p + i, len - i, ch);
 }
 
+static inline void simd_replace_byte_scalar_(const char *p, char *d, size_t len,
+                                             unsigned char f, unsigned char t)
+{
+    size_t i;
+    for (i = 0; i < len; i++) {
+        d[i] = ((unsigned char)p[i] == f) ? (char)t : p[i];
+    }
+}
+
+static inline void simd_replace_byte_(const char *p, char *d, size_t len,
+                                      unsigned char f, unsigned char t)
+{
+    size_t i = 0;
+    if (len < MSTR_SIMD_MIN_LEN) {
+        simd_replace_byte_scalar_(p, d, len, f, t);
+        return;
+    }
+#if MSTR_SIMD_AVX2
+    if (len - i >= 32u) {
+        __m256i v_f = _mm256_set1_epi8((char)f);
+        __m256i v_t = _mm256_set1_epi8((char)t);
+        while (len - i >= 32u) {
+            __m256i v = _mm256_loadu_si256((const __m256i *)(const void *)(p + i));
+            __m256i eq = _mm256_cmpeq_epi8(v, v_f);
+            __m256i out = _mm256_blendv_epi8(v, v_t, eq);
+            _mm256_storeu_si256((__m256i *)(void *)(d + i), out);
+            i += 32u;
+        }
+    }
+#elif MSTR_SIMD_SSE2
+    if (len - i >= 16u) {
+        __m128i v_f = _mm_set1_epi8((char)f);
+        __m128i v_t = _mm_set1_epi8((char)t);
+        while (len - i >= 16u) {
+            __m128i v = _mm_loadu_si128((const __m128i *)(const void *)(p + i));
+            __m128i eq = _mm_cmpeq_epi8(v, v_f);
+            __m128i out = _mm_or_si128(_mm_and_si128(eq, v_t), _mm_andnot_si128(eq, v));
+            _mm_storeu_si128((__m128i *)(void *)(d + i), out);
+            i += 16u;
+        }
+    }
+#elif MSTR_SIMD_NEON
+    if (len - i >= 16u) {
+        uint8x16_t v_f = vdupq_n_u8(f);
+        uint8x16_t v_t = vdupq_n_u8(t);
+        while (len - i >= 16u) {
+            uint8x16_t v = vld1q_u8((const uint8_t *)(p + i));
+            uint8x16_t eq = vceqq_u8(v, v_f);
+            uint8x16_t out = vbslq_u8(eq, v_t, v);
+            vst1q_u8((uint8_t *)(d + i), out);
+            i += 16u;
+        }
+    }
+#endif
+    simd_replace_byte_scalar_(p + i, d + i, len - i, f, t);
+}
+
 /* --- ASCII case mapping (scalar, SWAR SSO/tail, and SIMD) --- */
 
 static inline size_t casemap_find_scalar_(const char *p, size_t n, unsigned char lo)
@@ -1820,6 +1877,7 @@ static mstr replace_(mstr s, mstr from, mstr to, int all)
     if (fl == 1) { /* single-byte pattern: scan with SIMD/SWAR/scalar dispatch */
         unsigned char f = (unsigned char)fp[0];
         size_t k, first = 0;
+        if (tl == 1 && f == (unsigned char)tp[0]) return s;
         if (all) {
             count = simd_count_byte_(sp, sl, f);
         } else {
@@ -1836,8 +1894,7 @@ static mstr replace_(mstr s, mstr from, mstr to, int all)
             return r;
         }
         if (tl == 1) {
-            char fc = (char)f, t = tp[0];
-            for (k = 0; k < sl; k++) d[k] = sp[k] == fc ? t : sp[k];
+            simd_replace_byte_(sp, d, sl, f, (unsigned char)tp[0]);
             return r;
         }
         for (k = 0; k < sl; k++) {
@@ -3622,6 +3679,14 @@ size_t mstr_test_simd_find_byte_(const char *p, size_t len, unsigned char ch) { 
 size_t mstr_test_find_byte_scalar_(const char *p, size_t len, unsigned char ch) { return simd_find_byte_scalar_(p, len, ch); }
 size_t mstr_test_simd_count_byte_(const char *p, size_t len, unsigned char ch) { return simd_count_byte_(p, len, ch); }
 size_t mstr_test_count_byte_scalar_(const char *p, size_t len, unsigned char ch) { return simd_count_byte_scalar_(p, len, ch); }
+void mstr_test_simd_replace_byte_(const char *p, char *d, size_t len, unsigned char f, unsigned char t)
+{
+    simd_replace_byte_(p, d, len, f, t);
+}
+void mstr_test_replace_byte_scalar_(const char *p, char *d, size_t len, unsigned char f, unsigned char t)
+{
+    simd_replace_byte_scalar_(p, d, len, f, t);
+}
 int mstr_test_u8_valid_scalar_(const char *p, size_t len) { return mstr_u8_valid_scalar_(p, len); }
 int mstr_test_u8_valid_short_swar_(const char *p, size_t len) { return mstr_u8_valid_short_swar_(p, len); }
 int mstr_test_u8_valid_bytes_(const char *p, size_t len) { return mstr_u8_valid_bytes_(p, len); }

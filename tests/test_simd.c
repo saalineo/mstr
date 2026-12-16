@@ -26,6 +26,8 @@ extern size_t mstr_test_simd_find_byte_(const char *p, size_t len, unsigned char
 extern size_t mstr_test_find_byte_scalar_(const char *p, size_t len, unsigned char ch);
 extern size_t mstr_test_simd_count_byte_(const char *p, size_t len, unsigned char ch);
 extern size_t mstr_test_count_byte_scalar_(const char *p, size_t len, unsigned char ch);
+extern void mstr_test_simd_replace_byte_(const char *p, char *d, size_t len, unsigned char f, unsigned char t);
+extern void mstr_test_replace_byte_scalar_(const char *p, char *d, size_t len, unsigned char f, unsigned char t);
 extern int mstr_test_u8_valid_scalar_(const char *p, size_t len);
 extern int mstr_test_u8_valid_short_swar_(const char *p, size_t len);
 extern int mstr_test_u8_valid_bytes_(const char *p, size_t len);
@@ -1184,6 +1186,93 @@ static void test_trim_case_replace_1b_simd(void)
     }
 }
 
+static void test_replace_byte_simd(void)
+{
+    char src[256], got[256], exp[256];
+    size_t len, off, i;
+
+    /* Differential tests across lengths 0..160 and unaligned offsets 0..31 */
+    for (off = 0; off < 32u; off += 7u) {
+        for (len = 0; len <= 160u; len++) {
+            /* 1. No-match input */
+            memset(src + off, 'a', len);
+            memset(got, 0x5Au, sizeof got);
+            memset(exp, 0x5Au, sizeof exp);
+            mstr_test_simd_replace_byte_(src + off, got, len, ',', ';');
+            mstr_test_replace_byte_scalar_(src + off, exp, len, ',', ';');
+            CHECK(len == 0 || memcmp(got, exp, len) == 0);
+
+            /* 2. One match (at start, middle, end) */
+            if (len > 0) {
+                size_t positions[3];
+                size_t pi;
+                positions[0] = 0u;
+                positions[1] = len / 2u;
+                positions[2] = len - 1u;
+                for (pi = 0; pi < 3u; pi++) {
+                    memset(src + off, 'x', len);
+                    src[off + positions[pi]] = ',';
+                    mstr_test_simd_replace_byte_(src + off, got, len, ',', ';');
+                    mstr_test_replace_byte_scalar_(src + off, exp, len, ',', ';');
+                    CHECK(memcmp(got, exp, len) == 0);
+                }
+            }
+
+            /* 3. Many matches (every 2nd byte, and all bytes matching) */
+            for (i = 0; i < len; i++) {
+                src[off + i] = (i & 1u) ? ',' : (char)('A' + (i % 26u));
+            }
+            mstr_test_simd_replace_byte_(src + off, got, len, ',', ';');
+            mstr_test_replace_byte_scalar_(src + off, exp, len, ',', ';');
+            CHECK(len == 0 || memcmp(got, exp, len) == 0);
+
+            memset(src + off, ',', len);
+            mstr_test_simd_replace_byte_(src + off, got, len, ',', ';');
+            mstr_test_replace_byte_scalar_(src + off, exp, len, ',', ';');
+            CHECK(len == 0 || memcmp(got, exp, len) == 0);
+        }
+    }
+
+    /* Exact-size unpadded heap buffers + public mstr_replace_all API (no-match, 1 match, many matches, f==t) */
+    for (len = 0; len <= 96u; len += 15u) {
+        char *exact = len ? (char *)malloc(len) : NULL;
+        char *out = len ? (char *)malloc(len) : NULL;
+        if (len && (!exact || !out)) { free(exact); free(out); continue; }
+        if (len) {
+            memset(exact, 'b', len);
+            mstr_test_simd_replace_byte_(exact, out, len, 'a', 'z');
+            CHECK(memcmp(exact, out, len) == 0);
+            if (len >= 10u) {
+                exact[0] = 'a';
+                exact[len / 2u] = 'a';
+                exact[len - 1u] = 'a';
+                mstr_test_simd_replace_byte_(exact, out, len, 'a', 'z');
+                mstr_test_replace_byte_scalar_(exact, exp, len, 'a', 'z');
+                CHECK(memcmp(out, exp, len) == 0);
+            }
+        }
+        free(exact);
+        free(out);
+    }
+
+    mstr_scope {
+        mstr none = mstr_from("abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+        mstr one = mstr_from("abcdefghijklmnopqrstuvwxyz,0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+        mstr many = mstr_from("a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q,r,s,t,u,v,w,x,y,z,0,1,2,3,4,5,6");
+        mstr r_none = mstr_replace_all(none, mstr_from(","), mstr_from(";"));
+        mstr r_same = mstr_replace_all(many, mstr_from(","), mstr_from(","));
+        mstr r_one = mstr_replace_all(one, mstr_from(","), mstr_from(";"));
+        mstr r_many = mstr_replace_all(many, mstr_from(","), mstr_from(";"));
+        CHECK(mstr_eq(r_none, none));
+        CHECK(mstr_ptr(&r_none) == mstr_ptr(&none));
+        CHECK(mstr_eq(r_same, many));
+        CHECK(mstr_ptr(&r_same) == mstr_ptr(&many));
+        CHECK(mstr_eq(r_one, mstr_from("abcdefghijklmnopqrstuvwxyz;0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ")));
+        CHECK(mstr_test_count_byte_scalar_(mstr_ptr(&r_many), mstr_len(r_many), ',') == 0u);
+        CHECK(mstr_test_count_byte_scalar_(mstr_ptr(&r_many), mstr_len(r_many), ';') == 32u);
+    }
+}
+
 int main(void)
 {
     test_bit_helpers();
@@ -1198,6 +1287,7 @@ int main(void)
     test_raw_find_simd();
     test_raw_rfind_simd();
     test_trim_case_replace_1b_simd();
+    test_replace_byte_simd();
     printf("simd_enabled=%d little_endian=%d: %d checks, %d failed\n",
            mstr_test_simd_enabled_(), mstr_test_little_endian_(), g_run, g_fail);
     return g_fail != 0;
