@@ -589,7 +589,7 @@ static inline unsigned simd_ctz32_scalar_(uint32_t m)
 #endif
 
 #if defined(MSTR_TEST_SIMD) || \
-    ((MSTR_UTF8_AVX2 || MSTR_UTF8_SSSE3 || MSTR_UTF8_NEON) && \
+    ((MSTR_SIMD_ENABLED || MSTR_UTF8_AVX2 || MSTR_UTF8_SSSE3 || MSTR_UTF8_NEON) && \
      !((defined(__GNUC__) || defined(__clang__)) && !defined(MSTR_NO_GNU_EXT)) && \
      !defined(_MSC_VER))
 static inline unsigned simd_clz32_scalar_(uint32_t m)
@@ -712,7 +712,10 @@ static inline unsigned iter_ctz32_(uint32_t m)
 #else
 static inline unsigned iter_ctz32_(uint32_t m) { return simd_ctz32_scalar_(m); }
 #endif
-#if !defined(MSTR_NO_SIMD) && defined(__BMI__)
+#endif
+
+#if MSTR_SIMD_ENABLED
+#if defined(__BMI__)
 #if !MSTR_SIMD_AVX2
 #include <immintrin.h>
 #endif
@@ -722,7 +725,7 @@ static inline unsigned iter_tzcnt32_(uint32_t m) { return iter_ctz32_(m); }
 #endif
 #endif
 
-#if defined(MSTR_TEST_SIMD) || MSTR_UTF8_AVX2 || MSTR_UTF8_SSSE3 || MSTR_UTF8_NEON
+#if defined(MSTR_TEST_SIMD) || MSTR_SIMD_ENABLED || MSTR_UTF8_AVX2 || MSTR_UTF8_SSSE3 || MSTR_UTF8_NEON
 #if (defined(__GNUC__) || defined(__clang__)) && !defined(MSTR_NO_GNU_EXT)
 static inline unsigned iter_clz32_(uint32_t m) { return (unsigned)__builtin_clz(m); }
 #elif defined(_MSC_VER)
@@ -1452,15 +1455,170 @@ size_t mstr_find(mstr hay, mstr needle)
     return mstr_find_p(&hay, &needle);
 }
 
-size_t mstr_rfind(mstr hay, mstr needle)
+static size_t raw_rfind_scalar_(const char *h, size_t hl, const char *n, size_t nl)
 {
-    size_t hl = mstr_len(hay), nl = mstr_len(needle), i;
-    const char *h = mstr_ptr(&hay), *n = mstr_ptr(&needle);
+    size_t i;
     if (nl == 0) return hl;
     if (nl > hl) return MSTR_NPOS;
     for (i = hl - nl + 1; i-- > 0;)
         if (h[i] == n[0] && memcmp(h + i, n, nl) == 0) return i;
     return MSTR_NPOS;
+}
+
+static size_t raw_rfind(const char *h, size_t hl, const char *n, size_t nl)
+{
+    if (nl == 0) return hl;
+    if (nl > hl) return MSTR_NPOS;
+    if (hl < MSTR_SIMD_MIN_LEN) return raw_rfind_scalar_(h, hl, n, nl);
+#if MSTR_SIMD_ENABLED
+    if (nl == 1u) {
+        size_t i = hl;
+#if MSTR_SIMD_AVX2
+        if (i >= 32u) {
+            __m256i v0 = _mm256_set1_epi8(n[0]);
+            for (; i >= 32u; i -= 32u) {
+                size_t base = i - 32u;
+                __m256i c0 = _mm256_loadu_si256((const __m256i *)(const void *)(h + base));
+                uint32_t found = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(c0, v0));
+                if (found != 0u) return base + (size_t)(31u - iter_clz32_(found));
+            }
+        }
+#elif MSTR_SIMD_SSE2
+        if (i >= 16u) {
+            __m128i v0 = _mm_set1_epi8(n[0]);
+            for (; i >= 16u; i -= 16u) {
+                size_t base = i - 16u;
+                __m128i c0 = _mm_loadu_si128((const __m128i *)(const void *)(h + base));
+                uint32_t found = (uint32_t)(unsigned)_mm_movemask_epi8(_mm_cmpeq_epi8(c0, v0));
+                if (found != 0u) return base + (size_t)(31u - iter_clz32_(found));
+            }
+        }
+#elif MSTR_SIMD_NEON
+        if (i >= 16u) {
+            static const uint8_t bit_mask_data[16] = {
+                0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80,
+                0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80
+            };
+            uint8x16_t bmask = vld1q_u8(bit_mask_data);
+            uint8x16_t v0 = vdupq_n_u8((uint8_t)n[0]);
+            for (; i >= 16u; i -= 16u) {
+                size_t base = i - 16u;
+                uint8x16_t c0 = vld1q_u8((const uint8_t *)(h + base));
+                uint8x16_t found = vceqq_u8(c0, v0);
+                if (vmaxvq_u8(found) != 0) {
+                    uint8x16_t s0 = vpaddq_u8(vandq_u8(found, bmask), vdupq_n_u8(0));
+                    uint8x16_t s1 = vpaddq_u8(s0, s0);
+                    uint8x16_t s2 = vpaddq_u8(s1, s1);
+                    uint32_t mask = (uint32_t)vgetq_lane_u16(vreinterpretq_u16_u8(s2), 0);
+                    return base + (size_t)(31u - iter_clz32_(mask));
+                }
+            }
+        }
+#endif
+        while (i-- > 0) {
+            if (h[i] == n[0]) return i;
+        }
+        return MSTR_NPOS;
+    }
+    if (nl <= MSTR_LP_SIMD_MAX_PAT) {
+        size_t i = hl - nl + 1u;
+#if MSTR_SIMD_AVX2
+        if (i >= 32u) {
+            unsigned char order[MSTR_LP_SIMD_MAX_PAT];
+            __m256i v0 = _mm256_set1_epi8(n[0]);
+            __m256i v1 = _mm256_set1_epi8(n[nl - 1u]);
+            lp_build_order_(nl, order);
+            for (; i >= 32u; i -= 32u) {
+                size_t base = i - 32u;
+                __m256i c0 = _mm256_loadu_si256((const __m256i *)(const void *)(h + base));
+                __m256i c1 = _mm256_loadu_si256((const __m256i *)(const void *)(h + base + nl - 1u));
+                uint32_t found = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(c0, v0)) &
+                                 (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(c1, v1));
+                if (found != 0u) {
+                    size_t k;
+                    for (k = 2u; k < nl; k++) {
+                        size_t idx = order[k];
+                        __m256i ck = _mm256_loadu_si256((const __m256i *)(const void *)(h + base + idx));
+                        found &= (uint32_t)_mm256_movemask_epi8(
+                            _mm256_cmpeq_epi8(ck, _mm256_set1_epi8(n[idx])));
+                        if (found == 0u) break;
+                    }
+                    if (found != 0u) return base + (size_t)(31u - iter_clz32_(found));
+                }
+            }
+        }
+#elif MSTR_SIMD_SSE2
+        if (i >= 16u) {
+            unsigned char order[MSTR_LP_SIMD_MAX_PAT];
+            __m128i v0 = _mm_set1_epi8(n[0]);
+            __m128i v1 = _mm_set1_epi8(n[nl - 1u]);
+            lp_build_order_(nl, order);
+            for (; i >= 16u; i -= 16u) {
+                size_t base = i - 16u;
+                __m128i c0 = _mm_loadu_si128((const __m128i *)(const void *)(h + base));
+                __m128i c1 = _mm_loadu_si128((const __m128i *)(const void *)(h + base + nl - 1u));
+                uint32_t found = (uint32_t)(unsigned)_mm_movemask_epi8(_mm_cmpeq_epi8(c0, v0)) &
+                                 (uint32_t)(unsigned)_mm_movemask_epi8(_mm_cmpeq_epi8(c1, v1));
+                if (found != 0u) {
+                    size_t k;
+                    for (k = 2u; k < nl; k++) {
+                        size_t idx = order[k];
+                        __m128i ck = _mm_loadu_si128((const __m128i *)(const void *)(h + base + idx));
+                        found &= (uint32_t)(unsigned)_mm_movemask_epi8(
+                            _mm_cmpeq_epi8(ck, _mm_set1_epi8(n[idx])));
+                        if (found == 0u) break;
+                    }
+                    if (found != 0u) return base + (size_t)(31u - iter_clz32_(found));
+                }
+            }
+        }
+#elif MSTR_SIMD_NEON
+        if (i >= 16u) {
+            static const uint8_t bit_mask_data[16] = {
+                0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80,
+                0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80
+            };
+            unsigned char order[MSTR_LP_SIMD_MAX_PAT];
+            uint8x16_t bmask = vld1q_u8(bit_mask_data);
+            uint8x16_t v0 = vdupq_n_u8((uint8_t)n[0]);
+            uint8x16_t v1 = vdupq_n_u8((uint8_t)n[nl - 1u]);
+            lp_build_order_(nl, order);
+            for (; i >= 16u; i -= 16u) {
+                size_t base = i - 16u;
+                uint8x16_t c0 = vld1q_u8((const uint8_t *)(h + base));
+                uint8x16_t c1 = vld1q_u8((const uint8_t *)(h + base + nl - 1u));
+                uint8x16_t found = vandq_u8(vceqq_u8(c0, v0), vceqq_u8(c1, v1));
+                if (vmaxvq_u8(found) != 0) {
+                    size_t k;
+                    for (k = 2u; k < nl; k++) {
+                        size_t idx = order[k];
+                        uint8x16_t ck = vld1q_u8((const uint8_t *)(h + base + idx));
+                        found = vandq_u8(found, vceqq_u8(ck, vdupq_n_u8((uint8_t)n[idx])));
+                        if (vmaxvq_u8(found) == 0) break;
+                    }
+                    if (vmaxvq_u8(found) != 0) {
+                        uint8x16_t s0 = vpaddq_u8(vandq_u8(found, bmask), vdupq_n_u8(0));
+                        uint8x16_t s1 = vpaddq_u8(s0, s0);
+                        uint8x16_t s2 = vpaddq_u8(s1, s1);
+                        uint32_t mask = (uint32_t)vgetq_lane_u16(vreinterpretq_u16_u8(s2), 0);
+                        return base + (size_t)(31u - iter_clz32_(mask));
+                    }
+                }
+            }
+        }
+#endif
+        while (i-- > 0) {
+            if (h[i] == n[0] && memcmp(h + i, n, nl) == 0) return i;
+        }
+        return MSTR_NPOS;
+    }
+#endif
+    return raw_rfind_scalar_(h, hl, n, nl);
+}
+
+size_t mstr_rfind(mstr hay, mstr needle)
+{
+    return raw_rfind(mstr_ptr(&hay), mstr_len(hay), mstr_ptr(&needle), mstr_len(needle));
 }
 
 int mstr_contains(mstr hay, mstr needle) { return mstr_find_p(&hay, &needle) != MSTR_NPOS; }
@@ -3503,6 +3661,14 @@ size_t mstr_test_raw_find_scalar_(const char *h, size_t hl, const char *n, size_
 size_t mstr_test_raw_find_(const char *h, size_t hl, const char *n, size_t nl)
 {
     return raw_find(h, hl, n, nl);
+}
+size_t mstr_test_raw_rfind_scalar_(const char *h, size_t hl, const char *n, size_t nl)
+{
+    return raw_rfind_scalar_(h, hl, n, nl);
+}
+size_t mstr_test_raw_rfind_(const char *h, size_t hl, const char *n, size_t nl)
+{
+    return raw_rfind(h, hl, n, nl);
 }
 mstr mstr_test_trim_case_replace_1b_scalar_(mstr s, mstr_ascii_case mode, mstr from, mstr to)
 {

@@ -890,6 +890,66 @@ static size_t w9_1k_fused(long iters) { return w9_fused(g_w9_1k_m, iters); }
 static size_t w9_noop_nested(long iters) { return w9_nested(g_w9_noop_m, iters); }
 static size_t w9_noop_fused(long iters) { return w9_fused(g_w9_noop_m, iters); }
 
+/* ================= W10: mstr_rfind (scalar vs backward SIMD) ================= */
+static char g_w10_hay[1025];
+static mstr g_w10_hay_m;
+static mstr g_w10_p1, g_w10_p4, g_w10_p16, g_w10_pabs;
+
+static void build_w10(void)
+{
+    static const char text[] =
+        "the quick brown fox jumps over the lazy dog and keeps running through the quiet forest ";
+    size_t i, tlen = sizeof text - 1u;
+    for (i = 0; i < 1024u; i++) g_w10_hay[i] = text[i % tlen];
+    /* Plant unique matches near the beginning so backward search scans ~960 bytes */
+    memcpy(g_w10_hay + 32u, "Zneedle_4needle_16_pattern", 26u);
+    g_w10_hay[1024] = 0;
+    g_w10_hay_m = mstr_from(g_w10_hay);
+    g_w10_p1 = mstr_from("Z");
+    g_w10_p4 = mstr_from("le_4");
+    g_w10_p16 = mstr_from("needle_16_patter");
+    /* Absent pattern starting with 'e' (frequent in English text) */
+    g_w10_pabs = mstr_from("e_absent_pattern");
+}
+
+static size_t w10_scalar_rfind(mstr hay, mstr ndl, long iters)
+{
+    const char *h = mstr_ptr(&hay), *n = mstr_ptr(&ndl);
+    size_t hl = mstr_len(hay), nl = mstr_len(ndl), acc = 0;
+    long rep;
+    for (rep = 0; rep < iters; rep++) {
+        size_t i, res = MSTR_NPOS;
+        if (nl == 0) {
+            res = hl;
+        } else if (nl <= hl) {
+            for (i = hl - nl + 1u; i-- > 0;) {
+                if (h[i] == n[0] && memcmp(h + i, n, nl) == 0) { res = i; break; }
+            }
+        }
+        acc += res + 1u;
+    }
+    return acc;
+}
+
+static size_t w10_mstr_rfind(mstr hay, mstr ndl, long iters)
+{
+    size_t acc = 0;
+    long rep;
+    for (rep = 0; rep < iters; rep++) {
+        acc += mstr_rfind(hay, ndl) + 1u;
+    }
+    return acc;
+}
+
+static size_t w10_p1_scalar(long iters) { return w10_scalar_rfind(g_w10_hay_m, g_w10_p1, iters); }
+static size_t w10_p1_simd(long iters) { return w10_mstr_rfind(g_w10_hay_m, g_w10_p1, iters); }
+static size_t w10_p4_scalar(long iters) { return w10_scalar_rfind(g_w10_hay_m, g_w10_p4, iters); }
+static size_t w10_p4_simd(long iters) { return w10_mstr_rfind(g_w10_hay_m, g_w10_p4, iters); }
+static size_t w10_p16_scalar(long iters) { return w10_scalar_rfind(g_w10_hay_m, g_w10_p16, iters); }
+static size_t w10_p16_simd(long iters) { return w10_mstr_rfind(g_w10_hay_m, g_w10_p16, iters); }
+static size_t w10_pabs_scalar(long iters) { return w10_scalar_rfind(g_w10_hay_m, g_w10_pabs, iters); }
+static size_t w10_pabs_simd(long iters) { return w10_mstr_rfind(g_w10_hay_m, g_w10_pabs, iters); }
+
 /* ================= harness ================= */
 typedef size_t (*w1_fn)(const char *, char *, size_t);
 typedef size_t (*w2_fn)(const char *);
@@ -1133,6 +1193,24 @@ static void print_w9(const w3_row *rows, int n, int md)
     }
 }
 
+static void print_w10(const w3_row *rows, int n, int md)
+{
+    int i;
+    if (md) {
+        printf("\n### W10: mstr_rfind (scalar vs backward SIMD)\n\n"
+               "| workload | scalar (ns/op) | mstr_rfind (ns/op) | speedup |\n|---|---:|---:|---:|\n");
+        for (i = 0; i < n; i++)
+            printf("| %s | %.1f | %.1f | %.2fx |\n", rows[i].name, rows[i].val_ns, rows[i].ptr_ns,
+                   rows[i].val_ns / rows[i].ptr_ns);
+    } else {
+        printf("\nW10: mstr_rfind (scalar vs backward SIMD)\n%-26s %12s %12s %10s\n",
+               "workload", "scalar ns", "mstr_rfind ns", "speedup");
+        for (i = 0; i < n; i++)
+            printf("%-26s %12.1f %12.1f %9.2fx\n", rows[i].name, rows[i].val_ns, rows[i].ptr_ns,
+                   rows[i].val_ns / rows[i].ptr_ns);
+    }
+}
+
 static void print_rows(const char *title, const row *rows, int n, int md, int with_retained)
 {
     int i;
@@ -1158,7 +1236,7 @@ int main(int argc, char **argv)
     char ref[512], got[512];
     size_t rn, gn, i;
     row r1[6], r2[6];
-    w3_row r3[6], r4[7], r5[6], r6[4], r7[4], r8[4], r9[4];
+    w3_row r3[6], r4[7], r5[6], r6[4], r7[4], r8[4], r9[4], r10[4];
     w1_fn f1[6] = {w1_malloc_steps, w1_malloc_fused, w1_sds, w1_mstr_nested, w1_mstr_pipe, w1_mstr_fused};
     w2_fn f2[6] = {w2_mstr_each, w2_mstr_each_prebuilt, w2_mstr_split, w2_sds, w2_malloc_dup, w2_malloc_scan};
 
@@ -1173,6 +1251,7 @@ int main(int argc, char **argv)
     build_w7();
     build_w8();
     build_w9();
+    build_w10();
 
     /* all implementations must agree before anything is timed */
     rn = w1_malloc_fused(W1_IN, ref, sizeof ref);
@@ -1240,5 +1319,10 @@ int main(int argc, char **argv)
     r9[2] = run_w4("fused: 1KB line", w9_1k_nested, w9_1k_fused);
     r9[3] = run_w4("fused: 1KB no-op", w9_noop_nested, w9_noop_fused);
     print_w9(r9, 4, md);
+    r10[0] = run_w4("rfind: 1B in 1KB", w10_p1_scalar, w10_p1_simd);
+    r10[1] = run_w4("rfind: 4B in 1KB", w10_p4_scalar, w10_p4_simd);
+    r10[2] = run_w4("rfind: 16B in 1KB", w10_p16_scalar, w10_p16_simd);
+    r10[3] = run_w4("rfind: absent 16B in 1KB", w10_pabs_scalar, w10_pabs_simd);
+    print_w10(r10, 4, md);
     return g_sink == 0;
 }

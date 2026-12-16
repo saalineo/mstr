@@ -48,6 +48,8 @@ extern mstr mstr_test_casemap_scalar_(mstr s, int up);
 extern mstr mstr_test_casemap_(mstr s, int up);
 extern size_t mstr_test_raw_find_scalar_(const char *h, size_t hl, const char *n, size_t nl);
 extern size_t mstr_test_raw_find_(const char *h, size_t hl, const char *n, size_t nl);
+extern size_t mstr_test_raw_rfind_scalar_(const char *h, size_t hl, const char *n, size_t nl);
+extern size_t mstr_test_raw_rfind_(const char *h, size_t hl, const char *n, size_t nl);
 extern mstr mstr_test_trim_case_replace_1b_scalar_(mstr s, mstr_ascii_case mode, mstr from, mstr to);
 
 static int g_run, g_fail;
@@ -1003,6 +1005,118 @@ static void test_raw_find_simd(void)
     CHECK(mstr_test_raw_find_(hay, 5u, pat, 6u) == MSTR_NPOS);
 }
 
+static void test_raw_rfind_simd(void)
+{
+    char hay[320];
+    char pat[128];
+    size_t nl, pos, hl = 192u, i;
+
+    /* Pattern lengths 1..50, plus >50 (51, 64, 100): first, middle, last, multi-match, absent, near-miss */
+    {
+        static const size_t extra_lens[] = { 51u, 64u, 100u };
+        size_t ti, total = 50u + (sizeof extra_lens / sizeof extra_lens[0]);
+        for (ti = 0; ti < total; ti++) {
+            nl = (ti < 50u) ? (ti + 1u) : extra_lens[ti - 50u];
+            for (i = 0; i < nl; i++) pat[i] = (char)('a' + (i % 23u));
+
+            /* Test positions: first (0), vector-boundary (15, 16, 31, 32, 33), tail-boundaries, last (hl - nl) */
+            {
+                size_t positions[10];
+                size_t np = 0, pi;
+                positions[np++] = 0u;
+                positions[np++] = 15u;
+                positions[np++] = 16u;
+                positions[np++] = 31u;
+                positions[np++] = 32u;
+                positions[np++] = 33u;
+                if (hl >= nl + 33u) positions[np++] = hl - nl - 33u;
+                if (hl >= nl + 32u) positions[np++] = hl - nl - 32u;
+                if (hl >= nl + 16u) positions[np++] = hl - nl - 16u;
+                positions[np++] = hl - nl;
+
+                for (pi = 0; pi < np; pi++) {
+                    pos = positions[pi];
+                    if (pos + nl > hl) continue;
+                    memset(hay, 'Z', hl);
+                    /* Plant an earlier match before pos when possible to verify last-match semantics */
+                    if (pos >= nl + 1u) {
+                        memcpy(hay, pat, nl);
+                    }
+                    /* Plant a near-miss after pos (matching first and last byte) when possible */
+                    if (pos + nl + nl + 1u <= hl && nl >= 3u) {
+                        memcpy(hay + hl - nl, pat, nl);
+                        hay[hl - nl + (nl / 2u)] = '!';
+                    }
+                    memcpy(hay + pos, pat, nl);
+                    CHECK(mstr_test_raw_rfind_(hay, hl, pat, nl) == pos);
+                    CHECK(mstr_test_raw_rfind_(hay, hl, pat, nl) ==
+                          mstr_test_raw_rfind_scalar_(hay, hl, pat, nl));
+                }
+
+                /* Multiple matches within the same SIMD block */
+                if (nl <= 10u) {
+                    memset(hay, 'Z', hl);
+                    memcpy(hay + 34u, pat, nl);
+                    memcpy(hay + 34u + nl, pat, nl);
+                    CHECK(mstr_test_raw_rfind_(hay, hl, pat, nl) == 34u + nl);
+                    CHECK(mstr_test_raw_rfind_(hay, hl, pat, nl) ==
+                          mstr_test_raw_rfind_scalar_(hay, hl, pat, nl));
+                }
+
+                /* Absent pattern (even with matching endpoints) */
+                memset(hay, 'Z', hl);
+                if (nl >= 3u && hl >= nl + 10u) {
+                    memcpy(hay + 5u, pat, nl);
+                    hay[5u + (nl / 2u)] = '?';
+                    memcpy(hay + hl - nl, pat, nl);
+                    hay[hl - nl + (nl / 2u)] = '?';
+                }
+                CHECK(mstr_test_raw_rfind_(hay, hl, pat, nl) == MSTR_NPOS);
+                CHECK(mstr_test_raw_rfind_(hay, hl, pat, nl) ==
+                      mstr_test_raw_rfind_scalar_(hay, hl, pat, nl));
+            }
+        }
+    }
+
+    /* Short inputs (0..25 bytes) and differential check against scalar */
+    for (i = 0; i <= 25u; i++) {
+        size_t nlen;
+        memset(hay, 'a', i);
+        if (i >= 3u) hay[1] = 'b';
+        if (i >= 7u) hay[i - 2u] = 'b';
+        for (nlen = 0; nlen <= 4u; nlen++) {
+            const char *p = (nlen == 1u) ? "b" : (nlen == 2u) ? "ab" : (nlen == 3u) ? "aba" : "baab";
+            CHECK(mstr_test_raw_rfind_(hay, i, p, nlen) ==
+                  mstr_test_raw_rfind_scalar_(hay, i, p, nlen));
+        }
+    }
+
+    /* Unaligned offsets + exact-size heap buffer (no padding past hl) */
+    for (i = 0; i < 16u; i++) {
+        size_t exact_hl = 48u + i;
+        char *exact = (char *)malloc(exact_hl);
+        CHECK(exact != NULL);
+        if (!exact) continue;
+        memset(exact, 'x', exact_hl);
+        memcpy(pat, "needle_123", 10u);
+        memcpy(exact, pat, 10u);
+        CHECK(mstr_test_raw_rfind_(exact, exact_hl, pat, 10u) == 0u);
+        CHECK(mstr_test_raw_rfind_(exact, exact_hl, pat, 10u) ==
+              mstr_test_raw_rfind_scalar_(exact, exact_hl, pat, 10u));
+        memcpy(exact + exact_hl - 10u, pat, 10u);
+        CHECK(mstr_test_raw_rfind_(exact, exact_hl, pat, 10u) == exact_hl - 10u);
+        CHECK(mstr_test_raw_rfind_(exact, exact_hl, pat, 10u) ==
+              mstr_test_raw_rfind_scalar_(exact, exact_hl, pat, 10u));
+        free(exact);
+    }
+
+    /* Empty input / empty needle / needle longer than haystack */
+    CHECK(mstr_test_raw_rfind_("", 0u, "", 0u) == 0u);
+    CHECK(mstr_test_raw_rfind_("", 0u, "a", 1u) == MSTR_NPOS);
+    CHECK(mstr_test_raw_rfind_(hay, 10u, pat, 0u) == 10u);
+    CHECK(mstr_test_raw_rfind_(hay, 5u, pat, 6u) == MSTR_NPOS);
+}
+
 static void test_trim_case_replace_1b_simd(void)
 {
     static const mstr_ascii_case modes[3] = {
@@ -1082,6 +1196,7 @@ int main(void)
     test_trim_simd();
     test_casemap_simd();
     test_raw_find_simd();
+    test_raw_rfind_simd();
     test_trim_case_replace_1b_simd();
     printf("simd_enabled=%d little_endian=%d: %d checks, %d failed\n",
            mstr_test_simd_enabled_(), mstr_test_little_endian_(), g_run, g_fail);
