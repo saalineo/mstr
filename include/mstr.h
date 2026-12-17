@@ -74,6 +74,7 @@ typedef char mstr_assert_size_[(sizeof(mstr) == 24) ? 1 : -1];
 #define MSTR_NPOS ((size_t)-1)
 
 enum { MSTR_SSO = 0, MSTR_REGION = 1, MSTR_VIEW = 2, MSTR_STATIC = 3 };
+#define MSTR_VIEW_BOX_ 0x80u
 
 #ifdef MSTR_CHECKED
 #define MSTR_LOC_ __FILE__, __LINE__
@@ -97,6 +98,10 @@ void mstr_check_(const mstr *s);
 #endif
 
 static inline unsigned mstr_state(const mstr *s) { return (unsigned)(s->b[MSTR_TAG_] & 3u); }
+static inline int mstr_is_box_view_(const mstr *s)
+{
+    return (s->b[MSTR_TAG_] & (MSTR_VIEW_BOX_ | 3u)) == (MSTR_VIEW_BOX_ | MSTR_VIEW);
+}
 static inline size_t mstr_sso_len_(const mstr *s) { return (size_t)((s->b[MSTR_TAG_] >> 2) & 31u); }
 
 static inline size_t mstr_len_p_(const mstr *s)
@@ -127,6 +132,16 @@ static inline uint64_t mstr_serial_(const mstr *s)
     int i;
     for (i = 4; i >= 0; i--) v = (v << 8) | s->b[18 + i];
     return v;
+}
+static inline uint32_t mstr_box_key_(const mstr *s)
+{
+    uint32_t k;
+    memcpy(&k, s->b + 16, sizeof k);
+    return k;
+}
+static inline uint32_t mstr_box_off24_(const mstr *s)
+{
+    return (uint32_t)s->b[20] | ((uint32_t)s->b[21] << 8) | ((uint32_t)s->b[22] << 16);
 }
 
 static inline mstr mstr_empty(void)
@@ -167,6 +182,19 @@ static inline mstr mstr_make_long_(unsigned state, const char *p, size_t n,
     r.b[17] = (unsigned char)((depth >> 8) & 0xFFu);
     for (i = 0; i < 5; i++) r.b[18 + i] = (unsigned char)((serial >> (8 * i)) & 0xFFu);
     r.b[MSTR_TAG_] = (unsigned char)state;
+    return r;
+}
+
+static inline mstr mstr_make_box_view_(const char *p, size_t n, uint32_t key, uint32_t off24)
+{
+    mstr r = mstr_empty();
+    memcpy(r.b, &p, sizeof p);
+    memcpy(r.b + 8, &n, sizeof n);
+    memcpy(r.b + 16, &key, sizeof key);
+    r.b[20] = (unsigned char)(off24 & 0xFFu);
+    r.b[21] = (unsigned char)((off24 >> 8) & 0xFFu);
+    r.b[22] = (unsigned char)((off24 >> 16) & 0xFFu);
+    r.b[MSTR_TAG_] = (unsigned char)(MSTR_VIEW | MSTR_VIEW_BOX_);
     return r;
 }
 

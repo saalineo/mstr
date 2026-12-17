@@ -94,6 +94,7 @@ void mstr_fail_(const char *file, int line, const char *msg)
 #define CHUNK_MAX (1024u * 1024u) /* growth cap; also the largest chunk we cache */
 #define FREELIST_MAX 4u
 #define BLOCK_BITS 20u /* serials are handed out in blocks of 2^20 per thread */
+#define BOX_KEY_BITS 16u /* box keys are handed out in blocks of 2^16 per thread */
 #define QUAR_SIZE 64u
 #define RING_SIZE 256u /* remembers where recent scopes were entered (checked mode) */
 #define DEPTH_MAX 0xFFFFu
@@ -124,6 +125,7 @@ typedef struct tstate {
     frame *frames; /* frames[d] describes the scope at depth d; 0 = root */
     unsigned cap, depth;
     uint64_t counter, block_end;
+    uint64_t box_key, box_key_end;
     int inited, warned_root;
     mstr_stats stats;
 #ifdef MSTR_CHECKED
@@ -164,6 +166,7 @@ static void a_store(mstr_au64 *p, uint64_t v) { (void)_InterlockedExchange64((vo
  * g_next_block: hands out serial blocks so serials are unique across threads.
  * g_alloc/g_oom/g_used: write-once-before-first-use configuration. */
 static mstr_au64 g_next_block = 1; /* block 0 is never used: serial 0 = immortal */
+static mstr_au64 g_next_box_block = 1; /* block 0 is never used: key 0 = invalid */
 static mstr_au64 g_used;           /* set by the first library allocation */
 
 static void *def_alloc(size_t n, void *ctx) { (void)ctx; return malloc(n); }
@@ -237,6 +240,17 @@ static uint64_t next_serial(tstate *t)
         t->block_end = (blk + 1u) << BLOCK_BITS;
     }
     return t->counter++;
+}
+
+static uint32_t next_box_key(tstate *t)
+{
+    if (t->box_key >= t->box_key_end) {
+        uint64_t blk = a_add(&g_next_box_block, 1u);
+        if (blk >= ((uint64_t)1 << (32u - BOX_KEY_BITS))) mstr_fail_(0, 0, "box key space exhausted");
+        t->box_key = blk << BOX_KEY_BITS;
+        t->box_key_end = (blk + 1u) << BOX_KEY_BITS;
+    }
+    return (uint32_t)t->box_key++;
 }
 
 static void ts_free(tstate *t)
@@ -422,12 +436,41 @@ mstr_scope_t mstr_scope_enter_(const char *file, int line)
     return s;
 }
 
+#define BOX_HDR 16u
+#define BOX_MAGIC_LIVE 0x4D535452u /* "MSTR" */
+#define BOX_MAGIC_DEAD 0x44454144u /* "DEAD" */
+enum { BOX_EMPTY = 0, BOX_SMALL = 1, BOX_HEAP = 2, BOX_FREED = 3 };
+
+typedef struct bhdr {
+    uint32_t magic;
+    uint32_t key;
+    uint64_t len;
+} bhdr;
+typedef char bhdr_fits_[(sizeof(bhdr) == BOX_HDR) ? 1 : -1];
+
 void mstr_check_(const mstr *s)
 {
     unsigned st = mstr_state(s), d;
     uint64_t ser;
     tstate *t;
     if (st == MSTR_SSO || st == MSTR_STATIC) return;
+    if (mstr_is_box_view_(s)) {
+        const char *p;
+        uintptr_t aligned_p;
+        const char *raw;
+        bhdr h;
+        uint32_t key = mstr_box_key_(s);
+        uint32_t off24 = mstr_box_off24_(s);
+        memcpy(&p, s->b, sizeof p);
+        aligned_p = (uintptr_t)p & ~(uintptr_t)7;
+        raw = (const char *)(aligned_p - ((uintptr_t)off24 << 3) - BOX_HDR);
+        memcpy(&h, raw, sizeof h);
+        if (h.magic != BOX_MAGIC_LIVE || h.key == 0 || h.key != key) {
+            fprintf(stderr, "mstr: box view (key %u) used after box was freed\n", (unsigned)key);
+            abort();
+        }
+        return;
+    }
     ser = mstr_serial_(s);
     if (ser == 0) return; /* VIEW into STATIC data: immortal */
     d = mstr_depth_(s);
@@ -534,7 +577,7 @@ mstr mstr_promote_(mstr_scope_t *s, mstr v, const char *file, int line)
     if (!scope_live(t, s)) mstr_fail_(file, line, "mstr_promote: scope is not the live scope of this thread");
     if (t->depth != s->depth) mstr_fail_(file, line, "mstr_promote: scope has unclosed inner scopes");
     /* Nothing to copy if the bytes do not live in this scope's arena range. */
-    if (st == MSTR_SSO || st == MSTR_STATIC || mstr_serial_(&v) == 0 || mstr_depth_(&v) < s->depth) {
+    if (st == MSTR_SSO || st == MSTR_STATIC || mstr_is_box_view_(&v) || mstr_serial_(&v) == 0 || mstr_depth_(&v) < s->depth) {
         mstr_scope_leave(s);
         return v;
     }
@@ -1313,6 +1356,22 @@ static inline void trim_case_replace_1b_apply_(const char *p, char *d, size_t n,
 }
 
 /* Core operations  */
+static inline mstr make_sub_view_(const mstr *src, const char *p, size_t n)
+{
+    if (mstr_is_box_view_(src)) {
+        const char *sp;
+        uintptr_t base;
+        size_t total_off, off24;
+        memcpy(&sp, src->b, sizeof sp);
+        base = ((uintptr_t)sp & ~(uintptr_t)7) - ((uintptr_t)mstr_box_off24_(src) << 3);
+        total_off = (size_t)((uintptr_t)p - base);
+        off24 = total_off >> 3;
+        if (off24 <= 0xFFFFFFu) return mstr_make_box_view_(p, n, mstr_box_key_(src), (uint32_t)off24);
+        return mstr_make_long_(MSTR_VIEW, p, n, 0, 0);
+    }
+    return mstr_make_long_(MSTR_VIEW, p, n, mstr_depth_(src), mstr_serial_(src));
+}
+
 /* Core of the Law of Small Results. Precondition: off + n <= len(s). */
 mstr mstr_sub_(const mstr *s, size_t off, size_t n)
 {
@@ -1320,7 +1379,7 @@ mstr mstr_sub_(const mstr *s, size_t off, size_t n)
     if (n <= MSTR_SSO_MAX) return mstr_make_sso_(p, n); /* demote: R3 */
     /* n > 22 implies s is not SSO, so a VIEW never points into an SSO buffer. */
     assert(mstr_state(s) != MSTR_SSO);
-    return mstr_make_long_(MSTR_VIEW, p, n, mstr_depth_(s), mstr_serial_(s));
+    return make_sub_view_(s, p, n);
 }
 
 mstr mstr_slice_(mstr s, size_t begin, size_t end, const char *file, int line)
@@ -2143,10 +2202,7 @@ static inline void iter_set_tok_(mstr *tok, const mstr *src, const char *p, size
         return;
     }
     assert(mstr_state(src) != MSTR_SSO);
-    memcpy(tok->b, &tp, sizeof tp);
-    memcpy(tok->b + 8, &tok_len, sizeof tok_len);
-    memcpy(tok->b + 16, src->b + 16, 7);
-    tok->b[MSTR_TAG_] = MSTR_VIEW;
+    *tok = make_sub_view_(src, tp, tok_len);
 }
 
 static inline void iter_emit_match_(mstr *tok, mstr *it, const char *p, size_t pos,
@@ -2337,16 +2393,6 @@ mstr *mstr_split(mstr s, mstr delim, size_t *count)
 
 /* Ownership: boxes */
 
-#define BOX_HDR 16u
-#define BOX_LIVE 0x4D5354524C495645ull /* "MSTRLIVE" */
-#define BOX_DEAD 0x4D53545244454144ull /* "MSTRDEAD" */
-enum { BOX_EMPTY = 0, BOX_SMALL = 1, BOX_HEAP = 2, BOX_FREED = 3 };
-
-typedef struct bhdr {
-    uint64_t magic, len;
-} bhdr;
-typedef char bhdr_fits_[(sizeof(bhdr) == BOX_HDR) ? 1 : -1];
-
 mstr_box mstr_own(mstr s)
 {
     size_t n = mstr_len(s);
@@ -2359,7 +2405,8 @@ mstr_box mstr_own(mstr s)
     } else {
         char *raw = (char *)mm_alloc(add_(BOX_HDR + 1u, n));
         bhdr h;
-        h.magic = BOX_LIVE;
+        h.magic = BOX_MAGIC_LIVE;
+        h.key = next_box_key(ts_get());
         h.len = n;
         memcpy(raw, &h, sizeof h);
         b.ptr = raw + BOX_HDR;
@@ -2374,7 +2421,15 @@ mstr mstr_unbox(const mstr_box *b)
 {
     switch (b->kind) {
     case BOX_SMALL: return b->small_;
-    case BOX_HEAP: return mstr_make_long_(MSTR_VIEW, b->ptr, b->len, 0, 0); /* immortal tag: see DESIGN.md */
+    case BOX_HEAP: {
+        bhdr h;
+        memcpy(&h, b->ptr - BOX_HDR, sizeof h);
+#ifdef MSTR_CHECKED
+        if (h.magic != BOX_MAGIC_LIVE || h.key == 0)
+            mstr_fail_(0, 0, "mstr_unbox: the box was already freed");
+#endif
+        return mstr_make_box_view_(b->ptr, b->len, h.key, 0);
+    }
     case BOX_FREED:
 #ifdef MSTR_CHECKED
         mstr_fail_(0, 0, "mstr_unbox: the box was already freed");
@@ -2394,9 +2449,10 @@ void mstr_box_free(mstr_box *b)
             bhdr h;
             void **slot;
             memcpy(&h, raw, sizeof h);
-            if (h.magic != BOX_LIVE)
+            if (h.magic != BOX_MAGIC_LIVE || h.key == 0)
                 mstr_fail_(0, 0, "mstr_box_free: double free (this buffer was already freed through another copy of the box)");
-            h.magic = BOX_DEAD;
+            h.magic = BOX_MAGIC_DEAD;
+            h.key = 0;
             memcpy(raw, &h, sizeof h);
             memset(b->ptr, 0xDD, b->len + 1u); /* stale views now read poison */
             slot = &t->quar[t->qpos++ % QUAR_SIZE];
@@ -3612,7 +3668,7 @@ mstr mstr_pipe_hop_(mstr_pipe_t *p, mstr r)
     const char *src = 0;
     char *dest;
     int copy = 0;
-    if ((st == MSTR_REGION || st == MSTR_VIEW) && mstr_serial_(&r) != 0) {
+    if ((st == MSTR_REGION || st == MSTR_VIEW) && !mstr_is_box_view_(&r) && mstr_serial_(&r) != 0) {
         src = mstr_ptr(&r);
         n = mstr_len(r);
         copy = above_mark(t, b, p->off, src);
