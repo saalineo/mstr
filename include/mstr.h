@@ -329,6 +329,7 @@ typedef struct mstr_scope_t {
 } mstr_scope_t;
 
 mstr_scope_t mstr_scope_enter_(const char *file, int line);
+mstr_scope_t mstr_scope_enter_strict_(const char *file, int line);
 #define mstr_scope_enter() mstr_scope_enter_(MSTR_LOC_)
 void mstr_scope_leave(mstr_scope_t *s); /* idempotent */
 
@@ -358,7 +359,8 @@ static inline void mstr_scope_cleanup_(mstr_scope_t *s) { mstr_scope_leave(s); }
  * enclosing scope rewinds to its own older bookmark, so nothing is corrupted,
  * only reclaimed later. `break`/`continue` bind to this macro's loop. */
 #define mstr_scope                                                              \
-    for (mstr_scope_t mstr_sc_ = mstr_scope_enter(), *mstr_once_ = &mstr_sc_;   \
+    for (mstr_scope_t mstr_sc_ = mstr_scope_enter_strict_(MSTR_LOC_),           \
+                      *mstr_once_ = &mstr_sc_;                                 \
          mstr_once_; mstr_scope_leave(&mstr_sc_), mstr_once_ = 0)
 #endif
 

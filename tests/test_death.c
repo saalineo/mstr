@@ -200,6 +200,39 @@ static void d_leave_on_wrong_thread(void)
     pthread_create(&th, 0, leaver, 0);
     pthread_join(th, 0);
 }
+static void d_leave_out_of_order_2(void)
+{
+    mstr_scope_t outer = mstr_scope_enter();
+    mstr_scope_t inner = mstr_scope_enter();
+    (void)inner;
+    mstr_scope_leave(&outer);
+}
+static void d_leave_out_of_order_3(void)
+{
+    mstr_scope_t s1 = mstr_scope_enter();
+    mstr_scope_t s2 = mstr_scope_enter();
+    mstr_scope_t s3 = mstr_scope_enter();
+    (void)s1;
+    (void)s3;
+    mstr_scope_leave(&s2);
+}
+static void d_leave_out_of_order_mixed(void)
+{
+    mstr_scope_t outer = mstr_scope_enter();
+    mstr_scope { mstr_scope_leave(&outer); }
+}
+static void d_leave_null(void)
+{
+    mstr_scope_leave(NULL);
+}
+static void d_leave_uninit_scope(void)
+{
+    mstr_scope_t bad;
+    memset(&bad, 0xAA, sizeof bad);
+    bad.file = __FILE__;
+    bad.line = __LINE__;
+    mstr_scope_leave(&bad);
+}
 
 static void d_box_double_free_copy(void)
 { /* boxes are bit-copyable: freeing a stale copy must be caught */
@@ -477,6 +510,21 @@ static void test_valid_uses(void)
     CHECK(mstr_len(kept) == 41);
     mstr_scope { mstr_scope { CHECK(mstr_len(kept) == 41); } }
     CHECK(mstr_len(stat_view) == 37); /* VIEW into STATIC data never expires */
+    { /* repeated enter/leave, deep nesting, and idempotent double-leave */
+        int i;
+        mstr_scope_t sc = mstr_scope_enter();
+        mstr v = big(32, 'v');
+        CHECK(mstr_len(v) == 32);
+        mstr_scope_leave(&sc);
+        mstr_scope_leave(&sc);
+        for (i = 0; i < 64; i++) {
+            mstr_scope_t rep = mstr_scope_enter();
+            mstr tmp = big(40, 'r');
+            CHECK(mstr_len(tmp) == 40);
+            mstr_scope_leave(&rep);
+        }
+        mstr_scope_leave(&sc); /* still idempotent after subsequent scopes reused the depth */
+    }
     mstr_box_free(&sb);
     mstr_box_free(&hb);
     mstr_share_release(sh);
@@ -509,6 +557,11 @@ int main(void)
     expect_death("nested inner value used in outer", d_nested_use_after_inner, "used after it ended", "test_death.c:");
     expect_death("cross-thread use", d_cross_thread, "different thread", NULL);
     expect_death("leave on wrong thread", d_leave_on_wrong_thread, "not live on this thread", "test_death.c:");
+    expect_death("leave out of order 2", d_leave_out_of_order_2, "out-of-order leave", "test_death.c:");
+    expect_death("leave out of order 3", d_leave_out_of_order_3, "out-of-order leave", "test_death.c:");
+    expect_death("leave out of order mixed", d_leave_out_of_order_mixed, "out-of-order leave", "test_death.c:");
+    expect_death("leave null scope", d_leave_null, "null pointer", NULL);
+    expect_death("leave uninit scope", d_leave_uninit_scope, "not live on this thread", "test_death.c:");
     expect_death("slice out of bounds", d_oob_slice, "out of bounds", "test_death.c:");
     expect_death("slice begin > end", d_inverted_slice, "out of bounds", "test_death.c:");
     expect_death("at out of bounds", d_oob_at, "out of bounds", "test_death.c:");

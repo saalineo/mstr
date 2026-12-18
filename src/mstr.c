@@ -110,6 +110,7 @@ typedef struct frame {
     uint64_t serial;
     const char *file;
     int line;
+    int strict;
 } frame;
 
 typedef struct ringent {
@@ -408,7 +409,7 @@ size_t mstr_debug_free_chunks_(void) { return ts_get()->nfree; }
 
 /* Scopes */
 
-mstr_scope_t mstr_scope_enter_(const char *file, int line)
+static mstr_scope_t scope_enter_impl_(const char *file, int line, int strict)
 {
     tstate *t = ts_get();
     mstr_scope_t s;
@@ -428,6 +429,7 @@ mstr_scope_t mstr_scope_enter_(const char *file, int line)
     t->frames[s.depth].serial = s.serial;
     t->frames[s.depth].file = file;
     t->frames[s.depth].line = line;
+    t->frames[s.depth].strict = strict;
 #ifdef MSTR_CHECKED
     t->ring[s.serial % RING_SIZE].serial = s.serial;
     t->ring[s.serial % RING_SIZE].file = file;
@@ -435,6 +437,10 @@ mstr_scope_t mstr_scope_enter_(const char *file, int line)
 #endif
     return s;
 }
+
+mstr_scope_t mstr_scope_enter_(const char *file, int line) { return scope_enter_impl_(file, line, 0); }
+
+mstr_scope_t mstr_scope_enter_strict_(const char *file, int line) { return scope_enter_impl_(file, line, 1); }
 
 #define BOX_HDR 16u
 #define BOX_MAGIC_LIVE 0x4D535452u /* "MSTR" */
@@ -602,9 +608,25 @@ static int scope_live(const tstate *t, const mstr_scope_t *s)
     return s->active && s->depth >= 1 && t->depth >= s->depth && t->frames[s->depth].serial == s->serial;
 }
 
+static int inner_frames_strict_(const tstate *t, unsigned from_depth)
+{
+    unsigned d;
+    for (d = from_depth; d <= t->depth; d++) {
+        if (!t->frames[d].strict) return 0;
+    }
+    return 1;
+}
+
 void mstr_scope_leave(mstr_scope_t *s)
 {
     tstate *t;
+    unsigned d;
+    if (!s) {
+#ifdef MSTR_CHECKED
+        mstr_fail_(0, 0, "mstr_scope_leave: null pointer");
+#endif
+        return;
+    }
     if (!s->active) return;
     t = ts_get();
     if (!scope_live(t, s)) { /* an enclosing scope already unwound us */
@@ -615,8 +637,18 @@ void mstr_scope_leave(mstr_scope_t *s)
         s->active = 0;
         return;
     }
+    if (s->depth != t->depth) {
+        if (!inner_frames_strict_(t, s->depth + 1u)) {
+            mstr_fail_(s->file, s->line,
+                       "mstr_scope_leave: out-of-order leave (expected top depth, inner scope still active)");
+        }
+    }
     s->active = 0;
     release_list(t, rewind_detach(t, (chunk *)s->chunk, s->off));
+    for (d = s->depth; d <= t->depth; d++) {
+        t->frames[d].serial = 0;
+        t->frames[d].strict = 0;
+    }
     t->depth = s->depth - 1u;
 }
 
@@ -689,6 +721,8 @@ mstr mstr_promote_(mstr_scope_t *s, mstr v, const char *file, int line)
     sz = round8(add_(n, 1u));
     pool = rewind_detach(t, (chunk *)s->chunk, s->off); /* source bytes stay intact */
     s->active = 0;
+    t->frames[s->depth].serial = 0;
+    t->frames[s->depth].strict = 0;
     t->depth = s->depth - 1u;
     c = t->cur;
     if (!c || c->cap - c->used < sz) {

@@ -5,6 +5,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 static int g_fail, g_run;
 #define CHECK(c)                                                                         \
@@ -551,6 +556,92 @@ static void test_scopes(void)
     /* many iterations reuse cached chunks instead of growing */
     for (i = 0; i < 200; i++) mstr_scope { (void)big(100000, 'q'); }
     CHECK(mstr_debug_free_chunks_() <= 4 && mstr_debug_chunk_count_() == chunks);
+
+    /* nested manual scopes (including >16 frames growth) and LIFO leave */
+    {
+        size_t s0 = mstr_debug_arena_used_();
+        mstr_scope_t a = mstr_scope_enter();
+        mstr sa = big(64, '1');
+        size_t s1 = mstr_debug_arena_used_();
+        mstr_scope_t b = mstr_scope_enter();
+        mstr sb = big(64, '2');
+        size_t s2 = mstr_debug_arena_used_();
+        mstr_scope_t c = mstr_scope_enter();
+        (void)big(128, '3');
+        CHECK(mstr_debug_arena_used_() > s2 && s2 > s1 && s1 > s0);
+        mstr_scope_leave(&c);
+        CHECK(mstr_debug_arena_used_() == s2);
+        CHECK(mstr_len(sb) == 64 && mstr_ptr(&sb)[0] == '2');
+        mstr_scope_leave(&b);
+        CHECK(mstr_debug_arena_used_() == s1);
+        CHECK(mstr_len(sa) == 64 && mstr_ptr(&sa)[63] == '1');
+        mstr_scope_leave(&a);
+        CHECK(mstr_debug_arena_used_() == s0);
+    }
+    {
+        mstr_scope_t stack[40];
+        size_t marks[40];
+        size_t base_used = mstr_debug_arena_used_();
+        for (i = 0; i < 40; i++) {
+            marks[i] = mstr_debug_arena_used_();
+            stack[i] = mstr_scope_enter();
+            (void)big(40, (char)('a' + (i % 26)));
+        }
+        for (i = 40; i > 0; i--) {
+            mstr_scope_leave(&stack[i - 1]);
+            CHECK(mstr_debug_arena_used_() == marks[i - 1]);
+        }
+        CHECK(mstr_debug_arena_used_() == base_used);
+    }
+
+    /* repeated manual enter/leave and idempotent double-leave */
+    {
+        size_t before_rep = mstr_debug_arena_used_();
+        for (i = 0; i < 500; i++) {
+            mstr_scope_t sc = mstr_scope_enter();
+            mstr tmp = big(90, 'r');
+            CHECK(mstr_len(tmp) == 90);
+            mstr_scope_leave(&sc);
+            mstr_scope_leave(&sc); /* idempotent */
+            CHECK(mstr_debug_arena_used_() == before_rep);
+        }
+        CHECK(mstr_debug_chunk_count_() == chunks);
+    }
+
+#ifdef MSTR_STRICT_SCOPE
+    { /* strict mode: break inside inner mstr_scope skips inner leave; outer reclaims all */
+        size_t before_strict = mstr_debug_arena_used_();
+        mstr_scope {
+            for (i = 0; i < 5; i++) {
+                mstr_scope {
+                    (void)big(120, 's');
+                    if (i == 1) break;
+                }
+            }
+            CHECK(mstr_debug_arena_used_() > before_strict);
+        }
+        CHECK(mstr_debug_arena_used_() == before_strict);
+    }
+#endif
+
+#ifndef _WIN32
+    { /* out-of-order manual leave must abort in both release and strict modes (no silent unwind) */
+        pid_t pid;
+        int st = 0;
+        fflush(NULL);
+        pid = fork();
+        if (pid == 0) {
+            freopen("/dev/null", "w", stderr);
+            mstr_scope_t outer = mstr_scope_enter();
+            mstr_scope_t inner = mstr_scope_enter();
+            (void)inner;
+            mstr_scope_leave(&outer);
+            _exit(0);
+        }
+        waitpid(pid, &st, 0);
+        CHECK(WIFSIGNALED(st) && WTERMSIG(st) == SIGABRT);
+    }
+#endif
 }
 
 #ifndef MSTR_STRICT_SCOPE
