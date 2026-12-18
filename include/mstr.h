@@ -87,9 +87,10 @@ MSTR_NORETURN void mstr_fail_(const char *file, int line, const char *msg);
 
 /* representation accessors  */
  
-/* Validates a REGION/VIEW against this thread's scope stack; aborts with the
- * scope's entry file:line if it is dead or foreign. Always defined; only
- * called automatically when MSTR_CHECKED is set. */
+/* Validates an mstr (SSO/STATIC/REGION/VIEW/box-view) and its lifetime
+ * against this thread's scope stack or box header; aborts on corruption or
+ * use-after-free. Always defined; only called automatically when MSTR_CHECKED
+ * is set. */
 void mstr_check_(const mstr *s);
 #ifdef MSTR_CHECKED
 #define MSTR_VALIDATE_(sp) mstr_check_(sp)
@@ -107,8 +108,8 @@ static inline size_t mstr_sso_len_(const mstr *s) { return (size_t)((s->b[MSTR_T
 static inline size_t mstr_len_p_(const mstr *s)
 {
     size_t n;
-    if (mstr_state(s) == MSTR_SSO) return mstr_sso_len_(s);
     MSTR_VALIDATE_(s);
+    if (mstr_state(s) == MSTR_SSO) return mstr_sso_len_(s);
     memcpy(&n, s->b + 8, sizeof n);
     return n;
 }
@@ -119,8 +120,8 @@ static inline size_t mstr_len(mstr s) { return mstr_len_p_(&s); }
 static inline const char *mstr_ptr(const mstr *s)
 {
     const char *p;
-    if (mstr_state(s) == MSTR_SSO) return (const char *)s->b;
     MSTR_VALIDATE_(s);
+    if (mstr_state(s) == MSTR_SSO) return (const char *)s->b;
     memcpy(&p, s->b, sizeof p);
     return p;
 }
@@ -232,8 +233,11 @@ int mstr_eq_(mstr a, mstr b);
 int mstr_eq_p_(const mstr *a, const mstr *b);
 static inline int mstr_eq(mstr a, mstr b)
 {
-    if (mstr_state(&a) == MSTR_SSO && mstr_state(&b) == MSTR_SSO)
+    if (mstr_state(&a) == MSTR_SSO && mstr_state(&b) == MSTR_SSO) {
+        MSTR_VALIDATE_(&a);
+        MSTR_VALIDATE_(&b);
         return mstr_eq_sso_(&a, &b);
+    }
     return mstr_eq_(a, b);
 }
 
@@ -250,8 +254,11 @@ static inline int mstr_eq_p(const mstr *a, const mstr *b)
 #ifdef MSTR_CHECKED
     if (!a || !b) mstr_fail_(0, 0, "mstr_eq_p: null pointer");
 #endif
-    if (mstr_state(a) == MSTR_SSO && mstr_state(b) == MSTR_SSO)
+    if (mstr_state(a) == MSTR_SSO && mstr_state(b) == MSTR_SSO) {
+        MSTR_VALIDATE_(a);
+        MSTR_VALIDATE_(b);
         return mstr_eq_sso_(a, b);
+    }
     return mstr_eq_p_(a, b);
 }
 int mstr_cmp(mstr a, mstr b); /* -1, 0, 1: bytewise then length */

@@ -226,11 +226,246 @@ static void d_promote_with_open_inner(void)
     (void)mstr_promote(&outer, S("x"));
 }
 
+/* ---- corrupted metadata & uninitialized stack values ---- */
+static const char STATIC_TEXT[] = "0123456789abcdefghijklmnopqrstuvwxyz";
+
+static void d_sso_len_23(void)
+{
+    mstr s = mstr_empty();
+    s.b[MSTR_TAG_] = (unsigned char)(23u << 2);
+    (void)mstr_len(s);
+}
+static void d_sso_len_31_eq_fast(void)
+{
+    mstr s = mstr_empty();
+    s.b[MSTR_TAG_] = (unsigned char)(31u << 2);
+    (void)mstr_eq(s, S("a"));
+}
+static void d_sso_len_23_eq_p_fast(void)
+{
+    mstr s = mstr_empty(), ok = S("a");
+    s.b[MSTR_TAG_] = (unsigned char)(23u << 2);
+    (void)mstr_eq_p(&s, &ok);
+}
+static void d_sso_not_nul_terminated(void)
+{
+    mstr s = mstr_make_sso_("hello", 5);
+    s.b[5] = '!';
+    (void)mstr_ptr(&s);
+}
+static void d_sso_not_nul_terminated_eq(void)
+{
+    mstr s = mstr_make_sso_("hello", 5);
+    s.b[5] = '!';
+    (void)mstr_eq(s, S("hello"));
+}
+static void d_sso_bad_padding(void)
+{
+    mstr s = mstr_make_sso_("hello", 5);
+    s.b[10] = 0xAAu;
+    (void)mstr_len(s);
+}
+static void d_sso_box_bit_set(void)
+{
+    mstr s = mstr_make_sso_("hello", 5);
+    s.b[MSTR_TAG_] |= (unsigned char)MSTR_VIEW_BOX_;
+    (void)mstr_ptr(&s);
+}
+static void d_static_nonzero_depth(void)
+{
+    mstr s = mstr_make_long_(MSTR_STATIC, STATIC_TEXT, sizeof(STATIC_TEXT) - 1u, 1u, 0u);
+    (void)mstr_len(s);
+}
+static void d_static_nonzero_serial(void)
+{
+    mstr s = mstr_make_long_(MSTR_STATIC, STATIC_TEXT, sizeof(STATIC_TEXT) - 1u, 0u, 1u);
+    (void)mstr_ptr(&s);
+}
+static void d_static_bad_tag_bits(void)
+{
+    mstr s = S("01234567890123456789012345");
+    s.b[MSTR_TAG_] |= (unsigned char)MSTR_VIEW_BOX_;
+    (void)mstr_len(s);
+}
+static void d_static_short_len(void)
+{
+    mstr s = mstr_make_long_(MSTR_STATIC, STATIC_TEXT, 5u, 0u, 0u);
+    (void)mstr_len(s);
+}
+static void d_static_null_ptr(void)
+{
+    mstr s = mstr_make_long_(MSTR_STATIC, NULL, 30u, 0u, 0u);
+    (void)mstr_ptr(&s);
+}
+static void d_region_zero_serial(void)
+{
+    mstr s = mstr_make_long_(MSTR_REGION, STATIC_TEXT, sizeof(STATIC_TEXT) - 1u, 0u, 0u);
+    (void)mstr_len(s);
+}
+static void d_region_bad_tag_bits(void)
+{
+    mstr_scope {
+        mstr s = big(40, 'r');
+        s.b[MSTR_TAG_] |= (unsigned char)(1u << 2);
+        (void)mstr_len(s);
+    }
+}
+static void d_region_short_len(void)
+{
+    mstr_scope {
+        mstr real = big(40, 'r');
+        mstr s = mstr_make_long_(MSTR_REGION, STATIC_TEXT, 10u, mstr_depth_(&real), mstr_serial_(&real));
+        (void)mstr_len(s);
+    }
+}
+static void d_view_immortal_nonzero_depth(void)
+{
+    mstr s = mstr_make_long_(MSTR_VIEW, STATIC_TEXT, sizeof(STATIC_TEXT) - 1u, 1u, 0u);
+    (void)mstr_len(s);
+}
+static void d_view_bad_tag_bits(void)
+{
+    mstr s = mstr_make_long_(MSTR_VIEW, STATIC_TEXT, sizeof(STATIC_TEXT) - 1u, 0u, 0u);
+    s.b[MSTR_TAG_] |= (unsigned char)(3u << 2);
+    (void)mstr_ptr(&s);
+}
+static void d_view_short_len(void)
+{
+    mstr s = mstr_make_long_(MSTR_VIEW, STATIC_TEXT, 12u, 0u, 0u);
+    (void)mstr_len(s);
+}
+static void d_view_null_ptr(void)
+{
+    mstr s = mstr_make_long_(MSTR_VIEW, NULL, 30u, 0u, 0u);
+    (void)mstr_ptr(&s);
+}
+static void d_box_view_bad_tag_bits(void)
+{
+    mstr_box b = mstr_own(S("a long enough string to need a heap buffer.."));
+    mstr v = mstr_unbox(&b);
+    v.b[MSTR_TAG_] |= (unsigned char)(1u << 2);
+    (void)mstr_len(v);
+    mstr_box_free(&b);
+}
+static void d_box_view_zero_key(void)
+{
+    mstr_box b = mstr_own(S("a long enough string to need a heap buffer.."));
+    mstr v = mstr_unbox(&b);
+    v.b[16] = v.b[17] = v.b[18] = v.b[19] = 0;
+    (void)mstr_ptr(&v);
+    mstr_box_free(&b);
+}
+static void d_box_view_short_len(void)
+{
+    mstr_box b = mstr_own(S("a long enough string to need a heap buffer.."));
+    mstr v = mstr_unbox(&b);
+    size_t bad_len = 10u;
+    memcpy(v.b + 8, &bad_len, sizeof bad_len);
+    (void)mstr_len(v);
+    mstr_box_free(&b);
+}
+static void d_box_view_null_ptr(void)
+{
+    mstr_box b = mstr_own(S("a long enough string to need a heap buffer.."));
+    mstr v = mstr_unbox(&b);
+    const char *np = NULL;
+    memcpy(v.b, &np, sizeof np);
+    (void)mstr_ptr(&v);
+    mstr_box_free(&b);
+}
+static void d_box_view_underflow_off(void)
+{
+    mstr_box b = mstr_own(S("a long enough string to need a heap buffer.."));
+    mstr v = mstr_unbox(&b);
+    const char *low = (const char *)(uintptr_t)64u;
+    uint32_t big_off24 = 0x100u;
+    memcpy(v.b, &low, sizeof low);
+    v.b[20] = (unsigned char)(big_off24 & 0xFFu);
+    v.b[21] = (unsigned char)((big_off24 >> 8) & 0xFFu);
+    v.b[22] = (unsigned char)((big_off24 >> 16) & 0xFFu);
+    (void)mstr_ptr(&v);
+    mstr_box_free(&b);
+}
+static void d_box_view_oob_len(void)
+{
+    mstr_box b = mstr_own(S("a long enough string to need a heap buffer.."));
+    mstr v = mstr_unbox(&b);
+    size_t huge = b.len + 8u;
+    memcpy(v.b + 8, &huge, sizeof huge);
+    (void)mstr_len(v);
+    mstr_box_free(&b);
+}
+static void d_stack_uninit_aa(void)
+{
+    mstr bad;
+    memset(&bad, 0xAA, sizeof bad);
+    (void)mstr_len_p_(&bad);
+}
+static void d_stack_uninit_ff(void)
+{
+    mstr bad;
+    memset(&bad, 0xFF, sizeof bad);
+    (void)mstr_ptr(&bad);
+}
+static void d_stack_uninit_55_cstr(void)
+{
+    mstr bad;
+    memset(&bad, 0x55, sizeof bad);
+    (void)mstr_cstr_p(&bad);
+}
+static void d_stack_uninit_sso_like(void)
+{
+    mstr bad;
+    mstr ok = S("ok");
+    memset(&bad, 0x41, sizeof bad);
+    bad.b[MSTR_TAG_] = (unsigned char)(1u << 2); /* looks like 1-byte SSO, but not NUL-terminated */
+    (void)mstr_eq_p(&bad, &ok);
+}
+static void d_stack_uninit_box_unbox(void)
+{
+    mstr_box bad;
+    memset(&bad, 0xAA, sizeof bad);
+    (void)mstr_unbox(&bad);
+}
+static void d_stack_uninit_box_free(void)
+{
+    mstr_box bad;
+    memset(&bad, 0xAA, sizeof bad);
+    mstr_box_free(&bad);
+}
+static void d_small_box_corrupted(void)
+{
+    mstr_box b = mstr_own(S("tiny"));
+    b.small_.b[4] = '!';
+    (void)mstr_unbox(&b);
+}
+
 /* ---- things that must NOT die ---- */
 static void test_valid_uses(void)
 {
+    mstr z = mstr_empty();
+    mstr sso22 = S("0123456789012345678901");
+    mstr stat23 = S("01234567890123456789012");
     mstr kept = S("");
     mstr stat_view = mstr_slice(S("a static literal that is longer than twenty-two"), 3, 40);
+    mstr_box sb = mstr_own(S("small box"));
+    mstr_box hb = mstr_own(S("heap box string that exceeds twenty-two bytes"));
+    mstr hv = mstr_unbox(&hb);
+    mstr hs = mstr_slice(hv, 5, 35);
+    mstr_shared *sh = mstr_share(S("shared string that exceeds twenty-two bytes"));
+    mstr shv = mstr_share_get(sh);
+
+    mstr_check_(&z);
+    mstr_check_(&sso22);
+    mstr_check_(&stat23);
+    mstr_check_(&stat_view);
+    mstr_check_(&hv);
+    mstr_check_(&hs);
+    mstr_check_(&shv);
+    CHECK(mstr_eq(z, mstr_empty()) && mstr_eq_p(&sso22, &sso22));
+    CHECK(mstr_len(mstr_unbox(&sb)) == 9);
+    CHECK(mstr_len(hs) == 30 && mstr_len(shv) == 43);
+
     { /* promoted into the ROOT scope, so it outlives every scope below */
         mstr_scope_t s = mstr_scope_enter();
         mstr r = mstr_cat(big(40, 'k'), S("!"));
@@ -242,6 +477,9 @@ static void test_valid_uses(void)
     CHECK(mstr_len(kept) == 41);
     mstr_scope { mstr_scope { CHECK(mstr_len(kept) == 41); } }
     CHECK(mstr_len(stat_view) == 37); /* VIEW into STATIC data never expires */
+    mstr_box_free(&sb);
+    mstr_box_free(&hb);
+    mstr_share_release(sh);
 }
 
 int main(void)
@@ -278,6 +516,38 @@ int main(void)
     expect_death("promote with open inner scope", d_promote_with_open_inner, "unclosed inner scopes", "test_death.c:");
     expect_death("box double free through a copy", d_box_double_free_copy, "double free", NULL);
     expect_death("box used after free", d_box_use_after_free, "already freed", NULL);
+    expect_death("sso len > 22", d_sso_len_23, "corrupted SSO metadata", NULL);
+    expect_death("sso len 31 via mstr_eq", d_sso_len_31_eq_fast, "corrupted SSO metadata", NULL);
+    expect_death("sso len 23 via mstr_eq_p", d_sso_len_23_eq_p_fast, "corrupted SSO metadata", NULL);
+    expect_death("sso missing NUL", d_sso_not_nul_terminated, "not NUL-terminated", NULL);
+    expect_death("sso missing NUL via mstr_eq", d_sso_not_nul_terminated_eq, "not NUL-terminated", NULL);
+    expect_death("sso bad trailing padding", d_sso_bad_padding, "corrupted SSO padding", NULL);
+    expect_death("sso box bit set", d_sso_box_bit_set, "corrupted SSO metadata", NULL);
+    expect_death("static nonzero depth", d_static_nonzero_depth, "corrupted STATIC metadata", NULL);
+    expect_death("static nonzero serial", d_static_nonzero_serial, "corrupted STATIC metadata", NULL);
+    expect_death("static bad tag bits", d_static_bad_tag_bits, "corrupted STATIC tag", NULL);
+    expect_death("static short len", d_static_short_len, "corrupted STATIC payload", NULL);
+    expect_death("static null ptr", d_static_null_ptr, "corrupted STATIC payload", NULL);
+    expect_death("region zero serial", d_region_zero_serial, "corrupted REGION metadata", NULL);
+    expect_death("region bad tag bits", d_region_bad_tag_bits, "corrupted REGION tag", NULL);
+    expect_death("region short len", d_region_short_len, "corrupted REGION payload", NULL);
+    expect_death("immortal view nonzero depth", d_view_immortal_nonzero_depth, "corrupted VIEW metadata", NULL);
+    expect_death("view bad tag bits", d_view_bad_tag_bits, "corrupted VIEW tag", NULL);
+    expect_death("view short len", d_view_short_len, "corrupted VIEW payload", NULL);
+    expect_death("view null ptr", d_view_null_ptr, "corrupted VIEW payload", NULL);
+    expect_death("box view bad tag bits", d_box_view_bad_tag_bits, "corrupted box view tag", NULL);
+    expect_death("box view zero key", d_box_view_zero_key, "corrupted box view metadata", NULL);
+    expect_death("box view short len", d_box_view_short_len, "corrupted box view metadata", NULL);
+    expect_death("box view null ptr", d_box_view_null_ptr, "corrupted box view metadata", NULL);
+    expect_death("box view offset underflow", d_box_view_underflow_off, "corrupted box view offset", NULL);
+    expect_death("box view out-of-bounds len", d_box_view_oob_len, "corrupted box view bounds", NULL);
+    expect_death("stack uninit 0xAA", d_stack_uninit_aa, "corrupted box view tag", NULL);
+    expect_death("stack uninit 0xFF", d_stack_uninit_ff, "corrupted STATIC tag", NULL);
+    expect_death("stack uninit 0x55", d_stack_uninit_55_cstr, "corrupted REGION tag", NULL);
+    expect_death("stack uninit sso-like", d_stack_uninit_sso_like, "not NUL-terminated", NULL);
+    expect_death("stack uninit box unbox", d_stack_uninit_box_unbox, "invalid or uninitialized box", NULL);
+    expect_death("stack uninit box free", d_stack_uninit_box_free, "invalid or uninitialized box", NULL);
+    expect_death("small box corrupted", d_small_box_corrupted, "not NUL-terminated", NULL);
     printf("%d death/validity checks, %d failed\n", g_run, g_fail);
     return g_fail != 0;
 }

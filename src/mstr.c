@@ -448,32 +448,134 @@ typedef struct bhdr {
 } bhdr;
 typedef char bhdr_fits_[(sizeof(bhdr) == BOX_HDR) ? 1 : -1];
 
-void mstr_check_(const mstr *s)
+static void check_sso_(const mstr *s)
 {
-    unsigned st = mstr_state(s), d;
-    uint64_t ser;
-    tstate *t;
-    if (st == MSTR_SSO || st == MSTR_STATIC) return;
-    if (mstr_is_box_view_(s)) {
-        const char *p;
-        uintptr_t aligned_p;
-        const char *raw;
-        bhdr h;
-        uint32_t key = mstr_box_key_(s);
-        uint32_t off24 = mstr_box_off24_(s);
-        memcpy(&p, s->b, sizeof p);
-        aligned_p = (uintptr_t)p & ~(uintptr_t)7;
-        raw = (const char *)(aligned_p - ((uintptr_t)off24 << 3) - BOX_HDR);
-        memcpy(&h, raw, sizeof h);
-        if (h.magic != BOX_MAGIC_LIVE || h.key == 0 || h.key != key) {
-            fprintf(stderr, "mstr: box view (key %u) used after box was freed\n", (unsigned)key);
+    unsigned char tag = s->b[MSTR_TAG_];
+    size_t n = mstr_sso_len_(s), i;
+    if ((tag & MSTR_VIEW_BOX_) != 0 || n > MSTR_SSO_MAX) {
+        fprintf(stderr, "mstr: corrupted SSO metadata (tag 0x%02x, len %lu)\n", (unsigned)tag, (unsigned long)n);
+        abort();
+    }
+    if (s->b[n] != '\0') {
+        fprintf(stderr, "mstr: SSO string is not NUL-terminated (len %lu)\n", (unsigned long)n);
+        abort();
+    }
+    for (i = n + 1u; i < MSTR_TAG_; i++) {
+        if (s->b[i] != 0) {
+            fprintf(stderr, "mstr: corrupted SSO padding or uninitialized stack value (len %lu, byte %lu)\n",
+                    (unsigned long)n, (unsigned long)i);
             abort();
         }
+    }
+}
+
+static void check_static_(const mstr *s)
+{
+    unsigned char tag = s->b[MSTR_TAG_];
+    const char *p;
+    size_t n;
+    unsigned d = mstr_depth_(s);
+    uint64_t ser = mstr_serial_(s);
+    if (tag != MSTR_STATIC) {
+        fprintf(stderr, "mstr: corrupted STATIC tag (0x%02x)\n", (unsigned)tag);
+        abort();
+    }
+    if (d != 0 || ser != 0) {
+        fprintf(stderr, "mstr: corrupted STATIC metadata (depth %u, serial %llu)\n", d, (unsigned long long)ser);
+        abort();
+    }
+    memcpy(&p, s->b, sizeof p);
+    memcpy(&n, s->b + 8, sizeof n);
+    if (!p || n <= MSTR_SSO_MAX) {
+        fprintf(stderr, "mstr: corrupted STATIC payload (ptr %p, len %lu)\n", (const void *)p, (unsigned long)n);
+        abort();
+    }
+}
+
+static void check_box_view_(const mstr *s)
+{
+    unsigned char tag = s->b[MSTR_TAG_];
+    const char *p;
+    size_t n;
+    uintptr_t aligned_p, off_bytes, off_in_box;
+    const char *raw;
+    bhdr h;
+    uint32_t key = mstr_box_key_(s);
+    uint32_t off24 = mstr_box_off24_(s);
+    if (tag != (unsigned char)(MSTR_VIEW | MSTR_VIEW_BOX_)) {
+        fprintf(stderr, "mstr: corrupted box view tag (0x%02x)\n", (unsigned)tag);
+        abort();
+    }
+    memcpy(&p, s->b, sizeof p);
+    memcpy(&n, s->b + 8, sizeof n);
+    if (!p || n <= MSTR_SSO_MAX || key == 0) {
+        fprintf(stderr, "mstr: corrupted box view metadata (key %u, len %lu)\n", (unsigned)key, (unsigned long)n);
+        abort();
+    }
+    aligned_p = (uintptr_t)p & ~(uintptr_t)7;
+    off_bytes = (uintptr_t)off24 << 3;
+    if (aligned_p <= off_bytes + BOX_HDR) {
+        fprintf(stderr, "mstr: corrupted box view offset (key %u, off24 %u)\n", (unsigned)key, (unsigned)off24);
+        abort();
+    }
+    raw = (const char *)(aligned_p - off_bytes - BOX_HDR);
+    memcpy(&h, raw, sizeof h);
+    if (h.magic != BOX_MAGIC_LIVE || h.key == 0 || h.key != key) {
+        fprintf(stderr, "mstr: box view (key %u) used after box was freed\n", (unsigned)key);
+        abort();
+    }
+    off_in_box = off_bytes + ((uintptr_t)p & (uintptr_t)7);
+    if (h.len <= MSTR_SSO_MAX || (uint64_t)off_in_box > h.len || (uint64_t)n > h.len - (uint64_t)off_in_box) {
+        fprintf(stderr, "mstr: corrupted box view bounds (key %u, off %lu, len %lu, box_len %llu)\n",
+                (unsigned)key, (unsigned long)off_in_box, (unsigned long)n, (unsigned long long)h.len);
+        abort();
+    }
+}
+
+void mstr_check_(const mstr *s)
+{
+    unsigned st, d;
+    unsigned char tag;
+    const char *p;
+    size_t n;
+    uint64_t ser;
+    tstate *t;
+    if (!s) mstr_fail_(0, 0, "mstr_check_: null pointer");
+    st = mstr_state(s);
+    if (st == MSTR_SSO) {
+        check_sso_(s);
         return;
     }
+    if (st == MSTR_STATIC) {
+        check_static_(s);
+        return;
+    }
+    if (mstr_is_box_view_(s)) {
+        check_box_view_(s);
+        return;
+    }
+    tag = s->b[MSTR_TAG_];
+    if (tag != (unsigned char)st) {
+        fprintf(stderr, "mstr: corrupted %s tag (0x%02x)\n", st == MSTR_REGION ? "REGION" : "VIEW", (unsigned)tag);
+        abort();
+    }
+    memcpy(&p, s->b, sizeof p);
+    memcpy(&n, s->b + 8, sizeof n);
+    if (!p || n <= MSTR_SSO_MAX) {
+        fprintf(stderr, "mstr: corrupted %s payload (ptr %p, len %lu)\n",
+                st == MSTR_REGION ? "REGION" : "VIEW", (const void *)p, (unsigned long)n);
+        abort();
+    }
     ser = mstr_serial_(s);
-    if (ser == 0) return; /* VIEW into STATIC data: immortal */
     d = mstr_depth_(s);
+    if (ser == 0) {
+        if (st == MSTR_REGION || d != 0) {
+            fprintf(stderr, "mstr: corrupted %s metadata (depth %u, serial 0)\n",
+                    st == MSTR_REGION ? "REGION" : "VIEW", d);
+            abort();
+        }
+        return; /* VIEW into STATIC / shared / >128MB box: immortal */
+    }
     t = ts_get();
     if (d <= t->depth && t->frames[d].serial == ser) return;
 #ifdef MSTR_CHECKED
@@ -576,6 +678,7 @@ mstr mstr_promote_(mstr_scope_t *s, mstr v, const char *file, int line)
     char *dest;
     if (!scope_live(t, s)) mstr_fail_(file, line, "mstr_promote: scope is not the live scope of this thread");
     if (t->depth != s->depth) mstr_fail_(file, line, "mstr_promote: scope has unclosed inner scopes");
+    MSTR_VALIDATE_(&v);
     /* Nothing to copy if the bytes do not live in this scope's arena range. */
     if (st == MSTR_SSO || st == MSTR_STATIC || mstr_is_box_view_(&v) || mstr_serial_(&v) == 0 || mstr_depth_(&v) < s->depth) {
         mstr_scope_leave(s);
@@ -2419,14 +2522,35 @@ mstr_box mstr_own(mstr s)
 
 mstr mstr_unbox(const mstr_box *b)
 {
+#ifdef MSTR_CHECKED
+    if (!b) mstr_fail_(0, 0, "mstr_unbox: null pointer");
+#endif
     switch (b->kind) {
-    case BOX_SMALL: return b->small_;
+    case BOX_EMPTY:
+#ifdef MSTR_CHECKED
+        if (b->ptr != 0 || b->len != 0)
+            mstr_fail_(0, 0, "mstr_unbox: corrupted empty box metadata");
+#endif
+        return mstr_empty();
+    case BOX_SMALL:
+#ifdef MSTR_CHECKED
+        mstr_check_(&b->small_);
+        if (mstr_state(&b->small_) != MSTR_SSO || b->len != mstr_sso_len_(&b->small_) || b->ptr != 0)
+            mstr_fail_(0, 0, "mstr_unbox: corrupted small box metadata");
+#endif
+        return b->small_;
     case BOX_HEAP: {
         bhdr h;
+#ifdef MSTR_CHECKED
+        if (!b->ptr || b->len <= MSTR_SSO_MAX)
+            mstr_fail_(0, 0, "mstr_unbox: corrupted heap box metadata");
+#endif
         memcpy(&h, b->ptr - BOX_HDR, sizeof h);
 #ifdef MSTR_CHECKED
         if (h.magic != BOX_MAGIC_LIVE || h.key == 0)
             mstr_fail_(0, 0, "mstr_unbox: the box was already freed");
+        if (h.len != b->len)
+            mstr_fail_(0, 0, "mstr_unbox: corrupted heap box length");
 #endif
         return mstr_make_box_view_(b->ptr, b->len, h.key, 0);
     }
@@ -2435,12 +2559,22 @@ mstr mstr_unbox(const mstr_box *b)
         mstr_fail_(0, 0, "mstr_unbox: the box was already freed");
 #endif
         return mstr_empty();
-    default: return mstr_empty();
+    default:
+#ifdef MSTR_CHECKED
+        mstr_fail_(0, 0, "mstr_unbox: invalid or uninitialized box");
+#endif
+        return mstr_empty();
     }
 }
 
 void mstr_box_free(mstr_box *b)
 {
+#ifdef MSTR_CHECKED
+    if (!b) mstr_fail_(0, 0, "mstr_box_free: null pointer");
+    if (b->kind > BOX_FREED) mstr_fail_(0, 0, "mstr_box_free: invalid or uninitialized box");
+    if (b->kind == BOX_HEAP && (!b->ptr || b->len <= MSTR_SSO_MAX))
+        mstr_fail_(0, 0, "mstr_box_free: corrupted heap box metadata");
+#endif
     if (b->kind == BOX_HEAP) {
         char *raw = b->ptr - BOX_HDR;
 #ifdef MSTR_CHECKED
@@ -3668,6 +3802,7 @@ mstr mstr_pipe_hop_(mstr_pipe_t *p, mstr r)
     const char *src = 0;
     char *dest;
     int copy = 0;
+    MSTR_VALIDATE_(&r);
     if ((st == MSTR_REGION || st == MSTR_VIEW) && !mstr_is_box_view_(&r) && mstr_serial_(&r) != 0) {
         src = mstr_ptr(&r);
         n = mstr_len(r);
@@ -3706,11 +3841,13 @@ void mstr_stats_reset_(void) { memset(&ts_get()->stats, 0, sizeof(mstr_stats)); 
 
 const char *mstr_cstr_p(const mstr *s)
 {
-    unsigned st = mstr_state(s);
+    unsigned st;
     size_t n;
     const char *p;
     mstr r;
     char *d;
+    MSTR_VALIDATE_(s);
+    st = mstr_state(s);
     if (st != MSTR_VIEW) return mstr_ptr(s); /* SSO, REGION, STATIC are NUL-terminated */
     n = mstr_len(*s);
     p = mstr_ptr(s);
