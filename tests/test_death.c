@@ -337,6 +337,58 @@ static void d_pipe_uninit_aa(void)
     (void)mstr_pipe_hop_(&p, S("x"));
 }
 
+/* ---- sized scope allocation budgets ---- */
+static void d_budget_exceeded(void)
+{
+    mstr_scope_t s = mstr_scope_enter_sized(64);
+    (void)big(30, 'a'); /* 32 */
+    (void)big(39, 'b'); /* 40 > 32 remaining */
+    mstr_scope_leave(&s);
+}
+static void d_budget_zero_exceeded(void)
+{
+    mstr_scope_t s = mstr_scope_enter_sized(0);
+    (void)big(23, 'z');
+    mstr_scope_leave(&s);
+}
+static void d_budget_child_exceeds_parent(void)
+{
+    mstr_scope_t parent = mstr_scope_enter_sized(64);
+    (void)big(30, 'p'); /* 32 used, 32 remaining */
+    mstr_scope { (void)big(39, 'c'); } /* 40 > 32 */
+    mstr_scope_leave(&parent);
+}
+static void d_budget_tighter_child_exceeded(void)
+{
+    mstr_scope_t parent = mstr_scope_enter_sized(512);
+    mstr_scope_t child = mstr_scope_enter_sized(32);
+    (void)big(39, 't'); /* 40 > child's 32 */
+    mstr_scope_leave(&child);
+    mstr_scope_leave(&parent);
+}
+static void d_budget_looser_child_exceeds_parent(void)
+{
+    mstr_scope_t parent = mstr_scope_enter_sized(64);
+    (void)big(30, 'p'); /* 32 remaining */
+    {
+        mstr_scope_t child = mstr_scope_enter_sized(256);
+        (void)big(39, 'l'); /* 40 > parent's 32 */
+        mstr_scope_leave(&child);
+    }
+    mstr_scope_leave(&parent);
+}
+static void d_budget_after_promote_exceeded(void)
+{
+    mstr_scope_t parent = mstr_scope_enter_sized(96);
+    (void)big(30, 'p'); /* 32 used, 64 remaining */
+    {
+        mstr_scope_t child = mstr_scope_enter();
+        (void)mstr_promote(&child, big(40, 'r')); /* 48 used in parent -> 80 total, 16 remaining */
+    }
+    (void)big(23, 'x'); /* 24 > 16 remaining */
+    mstr_scope_leave(&parent);
+}
+
 /* ---- corrupted metadata & uninitialized stack values ---- */
 static const char STATIC_TEXT[] = "0123456789abcdefghijklmnopqrstuvwxyz";
 
@@ -697,6 +749,12 @@ int main(void)
     expect_death("pipe null hop", d_pipe_null_hop, "null pointer", NULL);
     expect_death("pipe zero-init hop", d_pipe_uninit_zero, "uninitialized pipeline", NULL);
     expect_death("pipe 0xAA-init hop", d_pipe_uninit_aa, "used after enclosing scope ended", NULL);
+    expect_death("sized scope budget exceeded", d_budget_exceeded, "budget exceeded", "test_death.c:");
+    expect_death("sized scope zero budget exceeded", d_budget_zero_exceeded, "budget exceeded", "test_death.c:");
+    expect_death("sized parent exceeded by child", d_budget_child_exceeds_parent, "budget exceeded", "test_death.c:");
+    expect_death("sized tighter child exceeded", d_budget_tighter_child_exceeded, "budget exceeded", "test_death.c:");
+    expect_death("sized looser child exceeds parent", d_budget_looser_child_exceeds_parent, "budget exceeded", "test_death.c:");
+    expect_death("sized parent exceeded after promote", d_budget_after_promote_exceeded, "budget exceeded", "test_death.c:");
     printf("%d death/validity checks, %d failed\n", g_run, g_fail);
     return g_fail != 0;
 }

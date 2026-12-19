@@ -111,6 +111,9 @@ typedef struct frame {
     const char *file;
     int line;
     int strict;
+    size_t base_used;
+    size_t budget;
+    int bounded;
 } frame;
 
 typedef struct ringent {
@@ -123,6 +126,7 @@ typedef struct tstate {
     chunk *cur;
     chunk *freelist;
     size_t nfree, next_size;
+    size_t live_bytes;
     frame *frames; /* frames[d] describes the scope at depth d; 0 = root */
     unsigned cap, depth;
     uint64_t counter, block_end;
@@ -342,9 +346,48 @@ static size_t round8(size_t n)
     return (n + 7u) & ~(size_t)7u;
 }
 
+static size_t scope_remaining_at_(const tstate *t, unsigned max_depth)
+{
+    size_t rem = (size_t)-1;
+    unsigned d;
+    for (d = 0; d <= max_depth; d++) {
+        const frame *f = &t->frames[d];
+        if (f->bounded) {
+            size_t used = t->live_bytes - f->base_used;
+            size_t avail = (used < f->budget) ? (f->budget - used) : 0;
+            if (avail < rem) rem = avail;
+        }
+    }
+    return rem;
+}
+
+static void enforce_budget_at_(const tstate *t, unsigned max_depth, size_t sz, size_t base_live,
+                               const char *file, int line, const char *op)
+{
+    unsigned d;
+    for (d = 0; d <= max_depth; d++) {
+        const frame *f = &t->frames[d];
+        if (f->bounded) {
+            size_t used = base_live - f->base_used;
+            size_t avail = (used < f->budget) ? (f->budget - used) : 0;
+            if (sz > avail) {
+                char msg[192];
+                const char *err_file = file ? file : f->file;
+                int err_line = file ? line : f->line;
+                snprintf(msg, sizeof msg,
+                         "%s: scope allocation budget exceeded (need %llu bytes, %llu remaining of %llu at depth %u)",
+                         op, (unsigned long long)sz, (unsigned long long)avail, (unsigned long long)f->budget, d);
+                mstr_fail_(err_file, err_line, msg);
+            }
+        }
+    }
+}
+
 static void *arena_alloc(tstate *t, size_t n)
 {
     size_t sz = round8(n);
+    chunk *c;
+    void *p;
 #ifdef MSTR_CHECKED
     if (t->depth == 0 && !t->warned_root) {
         t->warned_root = 1;
@@ -353,8 +396,8 @@ static void *arena_alloc(tstate *t, size_t n)
                             "reclaimed at thread exit. Open an mstr_scope (set MSTR_NO_ROOT_WARNING to silence)\n");
     }
 #endif
-    chunk *c = t->cur;
-    void *p;
+    enforce_budget_at_(t, t->depth, sz, t->live_bytes, 0, 0, "arena_alloc");
+    c = t->cur;
 #ifdef MSTR_STATS
     t->stats.bumps++;
     t->stats.bytes += sz;
@@ -366,6 +409,7 @@ static void *arena_alloc(tstate *t, size_t n)
     }
     p = cdata(c) + c->used;
     c->used += sz;
+    t->live_bytes += sz;
     return p;
 }
 
@@ -379,12 +423,14 @@ static chunk *rewind_detach(tstate *t, chunk *b, size_t off)
     while (t->cur && t->cur != b) {
         chunk *c = t->cur;
         t->cur = c->prev;
+        t->live_bytes -= c->used;
         c->prev = pool;
         pool = c;
     }
     if (t->cur != b) mstr_fail_(0, 0, "arena corrupted: scope bookmark not found");
     if (b) {
         assert(off <= b->used);
+        t->live_bytes -= (b->used - off);
         b->used = off;
     }
     return pool;
@@ -409,7 +455,7 @@ size_t mstr_debug_free_chunks_(void) { return ts_get()->nfree; }
 
 /* Scopes */
 
-static mstr_scope_t scope_enter_impl_(const char *file, int line, int strict)
+static mstr_scope_t scope_enter_impl_(const char *file, int line, int strict, int bounded, size_t max_bytes)
 {
     tstate *t = ts_get();
     mstr_scope_t s;
@@ -430,6 +476,9 @@ static mstr_scope_t scope_enter_impl_(const char *file, int line, int strict)
     t->frames[s.depth].file = file;
     t->frames[s.depth].line = line;
     t->frames[s.depth].strict = strict;
+    t->frames[s.depth].base_used = t->live_bytes;
+    t->frames[s.depth].budget = max_bytes;
+    t->frames[s.depth].bounded = bounded;
 #ifdef MSTR_CHECKED
     t->ring[s.serial % RING_SIZE].serial = s.serial;
     t->ring[s.serial % RING_SIZE].file = file;
@@ -438,9 +487,26 @@ static mstr_scope_t scope_enter_impl_(const char *file, int line, int strict)
     return s;
 }
 
-mstr_scope_t mstr_scope_enter_(const char *file, int line) { return scope_enter_impl_(file, line, 0); }
+mstr_scope_t mstr_scope_enter_(const char *file, int line) { return scope_enter_impl_(file, line, 0, 0, 0); }
 
-mstr_scope_t mstr_scope_enter_strict_(const char *file, int line) { return scope_enter_impl_(file, line, 1); }
+mstr_scope_t mstr_scope_enter_strict_(const char *file, int line) { return scope_enter_impl_(file, line, 1, 0, 0); }
+
+mstr_scope_t mstr_scope_enter_sized_(size_t max_bytes, const char *file, int line)
+{
+    return scope_enter_impl_(file, line, 0, 1, max_bytes);
+}
+
+size_t mstr_scope_used(void)
+{
+    tstate *t = ts_get();
+    return t->live_bytes - t->frames[t->depth].base_used;
+}
+
+size_t mstr_scope_remaining(void)
+{
+    tstate *t = ts_get();
+    return scope_remaining_at_(t, t->depth);
+}
 
 #define BOX_HDR 16u
 #define BOX_MAGIC_LIVE 0x4D535452u /* "MSTR" */
@@ -648,6 +714,9 @@ void mstr_scope_leave(mstr_scope_t *s)
     for (d = s->depth; d <= t->depth; d++) {
         t->frames[d].serial = 0;
         t->frames[d].strict = 0;
+        t->frames[d].base_used = 0;
+        t->frames[d].budget = 0;
+        t->frames[d].bounded = 0;
     }
     t->depth = s->depth - 1u;
 }
@@ -719,10 +788,14 @@ mstr mstr_promote_(mstr_scope_t *s, mstr v, const char *file, int line)
     n = mstr_len(v);
     p = mstr_ptr(&v);
     sz = round8(add_(n, 1u));
+    enforce_budget_at_(t, s->depth - 1u, sz, t->frames[s->depth].base_used, file, line, "mstr_promote");
     pool = rewind_detach(t, (chunk *)s->chunk, s->off); /* source bytes stay intact */
     s->active = 0;
     t->frames[s->depth].serial = 0;
     t->frames[s->depth].strict = 0;
+    t->frames[s->depth].base_used = 0;
+    t->frames[s->depth].budget = 0;
+    t->frames[s->depth].bounded = 0;
     t->depth = s->depth - 1u;
     c = t->cur;
     if (!c || c->cap - c->used < sz) {
@@ -734,6 +807,7 @@ mstr mstr_promote_(mstr_scope_t *s, mstr v, const char *file, int line)
     memmove(dest, p, n); /* may overlap the source (same chunk, shifting down) */
     dest[n] = '\0';
     c->used += sz;
+    t->live_bytes += sz;
     release_list(t, pool);
     return mstr_make_long_(MSTR_REGION, dest, n, t->depth, t->frames[t->depth].serial);
 }
@@ -3886,6 +3960,7 @@ mstr mstr_pipe_hop_(mstr_pipe_t *p, mstr r)
         return r;
     }
     sz = round8(add_(n, 1u));
+    enforce_budget_at_(t, t->depth, sz, t->live_bytes, 0, 0, "mstr_pipe_hop_");
     c = t->cur;
     if (!c || c->cap - c->used < sz) { /* no room at the mark: continue in a fresh chunk */
         chunk *nc = chunk_take(t, sz, &pool);
@@ -3898,6 +3973,7 @@ mstr mstr_pipe_hop_(mstr_pipe_t *p, mstr r)
     if (dest != src) memmove(dest, src, n); /* overlap-safe; the source stays intact in `pool` until now */
     dest[n] = '\0';
     c->used += sz;
+    t->live_bytes += sz;
     release_list(t, pool);
     p->v = mstr_make_long_(MSTR_REGION, dest, n, t->depth, t->frames[t->depth].serial);
     return p->v;

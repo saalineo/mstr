@@ -62,9 +62,21 @@ LONG   [ ptr:8 ][ len:8 ][ depth:2 | serial:5 ][ tag ]
   chunks above the bookmark into a free list (max 4 chunks of <= 1 MB; the
   rest are `free`d). The arena is freed at thread exit via a pthread key
   destructor on POSIX; elsewhere call `mstr_thread_cleanup()`.
-* **Frames:** `frames[depth] = {serial, file, line}` is kept per thread now
-  (checked mode in M3 validates against it). Root = depth 0, serial 1;
-  serial 0 means immortal. Depth max 65535, serial max 2^40-1 (aborts).
+* **Frames:** `frames[depth] = {serial, file, line, strict, base_used, budget, bounded}`
+  is kept per thread now (checked mode in M3 validates against it). Root = depth 0,
+  serial 1; serial 0 means immortal. Depth max 65535, serial max 2^40-1 (aborts).
+* **Sized scopes (peak-live allocation budgets):** `mstr_scope_enter_sized(max_bytes)`
+  bounds **peak-live** arena bytes (8-byte rounded allocations) held within the scope
+  at any instant, not cumulative historical allocations. `tstate.live_bytes` tracks
+  exact live bytes across `arena_alloc`, `rewind_detach`, `mstr_promote_`, and
+  `mstr_pipe_hop_`; `mstr_scope_used()` returns `live_bytes - frames[depth].base_used`.
+  Child scopes (both `mstr_scope` and `mstr_scope_enter_sized`) share all enclosing
+  bounded ancestors' live limits (`mstr_scope_remaining()` returns the minimum across
+  active bounded frames, or `(size_t)-1` when unbounded). Leaving a child scope or
+  completing an `MSTR_PIPE` hop rewinds dead bytes and restores remaining capacity;
+  `mstr_promote_` rewinds the child first and validates parent remaining capacity
+  before committing the promoted value. SSO, `STATIC`, and `VIEW` slices use 0 arena
+  bytes. Exceeding any active budget aborts via `mstr_fail_`.
 * **Promote ends the scope.** `mstr_promote(&s, v)` rewinds to the child's
   bookmark and memmoves `v` down, so the scope is closed afterwards (leave
   becomes a no-op) and `mstr_scope_return` is the same call. A copy is needed

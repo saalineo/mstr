@@ -330,8 +330,21 @@ typedef struct mstr_scope_t {
 
 mstr_scope_t mstr_scope_enter_(const char *file, int line);
 mstr_scope_t mstr_scope_enter_strict_(const char *file, int line);
+/* Enters a scope with a peak-live arena budget of `max_bytes` (8-byte rounded
+ * allocations). Reclaimed child scopes and `MSTR_PIPE` hops restore capacity;
+ * SSO, STATIC, and VIEW slices consume 0 bytes. Child scopes inherit all
+ * enclosing budgets (effective remaining is the minimum across active bounded
+ * frames), and `mstr_promote` validates parent capacity. Exceeding a budget
+ * aborts via `mstr_fail_`. */
+mstr_scope_t mstr_scope_enter_sized_(size_t max_bytes, const char *file, int line);
 #define mstr_scope_enter() mstr_scope_enter_(MSTR_LOC_)
+#define mstr_scope_enter_sized(max_bytes) mstr_scope_enter_sized_((max_bytes), MSTR_LOC_)
 void mstr_scope_leave(mstr_scope_t *s); /* idempotent */
+/* Live arena bytes currently held in the active scope (including open children). */
+size_t mstr_scope_used(void);
+/* Remaining bytes allowed before hitting the tightest active scope budget, or
+ * (size_t)-1 if neither the current scope nor any ancestor is sized. */
+size_t mstr_scope_remaining(void);
 
 /* Ends the scope AND returns `v` valid in the parent: SSO/STATIC and data that
  * already lives in an older scope are returned unchanged; otherwise the bytes

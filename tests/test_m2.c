@@ -804,6 +804,158 @@ static void test_properties(void)
     }
 }
 
+#ifndef _WIN32
+static int budget_dies(int which)
+{
+    pid_t pid;
+    int st = 0;
+    fflush(NULL);
+    pid = fork();
+    if (pid == 0) {
+        if (!freopen("/dev/null", "w", stderr)) _exit(2);
+        if (which == 0) {
+            mstr_scope_t s = mstr_scope_enter_sized(32);
+            (void)big(40, 'a'); /* 41 -> rounds to 48 > 32 */
+            mstr_scope_leave(&s);
+        } else if (which == 1) {
+            mstr_scope_t s = mstr_scope_enter_sized(0);
+            (void)mstr_scope_alloc(1);
+            mstr_scope_leave(&s);
+        } else if (which == 2) {
+            mstr_scope_t outer = mstr_scope_enter_sized(64);
+            (void)big(30, 'a'); /* 31 -> 32 used, 32 remaining */
+            mstr_scope {
+                (void)big(39, 'b'); /* 40 -> 40 > 32 remaining */
+            }
+            mstr_scope_leave(&outer);
+        } else if (which == 3) {
+            mstr_scope_t outer = mstr_scope_enter_sized(256);
+            mstr_scope_t inner = mstr_scope_enter_sized(32);
+            (void)big(35, 'c'); /* 36 -> 40 > 32 */
+            mstr_scope_leave(&inner);
+            mstr_scope_leave(&outer);
+        } else {
+            mstr_scope_t outer = mstr_scope_enter_sized(64);
+            (void)big(30, 'a'); /* 32 used, 32 remaining */
+            {
+                mstr_scope_t inner = mstr_scope_enter_sized(128);
+                (void)big(39, 'd'); /* 40 > parent's 32 remaining */
+                mstr_scope_leave(&inner);
+            }
+            mstr_scope_leave(&outer);
+        }
+        _exit(0);
+    }
+    waitpid(pid, &st, 0);
+    return WIFSIGNALED(st) && WTERMSIG(st) == SIGABRT;
+}
+#endif
+
+static void test_sized_scopes(void)
+{
+    int i;
+    /* Unbounded scope reports (size_t)-1 remaining. */
+    CHECK(mstr_scope_remaining() == (size_t)-1);
+    mstr_scope {
+        CHECK(mstr_scope_used() == 0);
+        CHECK(mstr_scope_remaining() == (size_t)-1);
+        (void)big(30, 'u'); /* 31 -> 32 */
+        CHECK(mstr_scope_used() == 32);
+        CHECK(mstr_scope_remaining() == (size_t)-1);
+    }
+
+    /* 0-byte budget permits SSO, STATIC, VIEW, and 0-byte allocations. */
+    {
+        mstr stat = S("a static string longer than twenty-two bytes");
+        mstr_scope_t z = mstr_scope_enter_sized(0);
+        mstr sso = mstr_cat(S("ab"), S("cd"));
+        mstr vw = mstr_slice(stat, 2, 30);
+        CHECK(mstr_scope_used() == 0 && mstr_scope_remaining() == 0);
+        CHECK(mstr_eq(sso, S("abcd")) && mstr_len(vw) == 28);
+        (void)mstr_scope_alloc(0);
+        CHECK(mstr_scope_used() == 0 && mstr_scope_remaining() == 0);
+        mstr_scope_leave(&z);
+    }
+
+    /* Exact budget boundary, 8-byte rounding, and pipe peak-live reuse. */
+    {
+        mstr_scope_t s = mstr_scope_enter_sized(96);
+        CHECK(mstr_scope_used() == 0 && mstr_scope_remaining() == 96);
+        mstr a = big(31, 'a'); /* 31+1 = 32 */
+        CHECK(mstr_len(a) == 31 && mstr_scope_used() == 32 && mstr_scope_remaining() == 64);
+        mstr b = big(63, 'b'); /* 63+1 = 64 -> exact remaining 0 */
+        CHECK(mstr_len(b) == 63 && mstr_scope_used() == 96 && mstr_scope_remaining() == 0);
+        mstr_scope_leave(&s);
+    }
+    {
+        mstr_scope_t s = mstr_scope_enter_sized(128);
+        /* Two sequential 40-byte pipes (each allocates 40+40 during hop, then rewinds to 40) */
+        for (i = 0; i < 4; i++) {
+            mstr_pipe_t p = mstr_pipe_begin_(S("   hello sized pipeline world   "));
+            (void)mstr_pipe_hop_(&p, mstr_trim(p.v));    /* 26+1 -> 32 */
+            (void)mstr_pipe_hop_(&p, mstr_upper(p.v));   /* 26+1 -> 32 */
+            (void)mstr_pipe_end_(&p);
+        }
+        /* All 4 iterations keep only their 4 retained 32-byte results -> 128 bytes total */
+        CHECK(mstr_scope_used() == 128 && mstr_scope_remaining() == 0);
+        mstr_scope_leave(&s);
+    }
+
+    /* Nested child scopes: sequential reuse (peak-live) and tighter/looser child caps. */
+    {
+        mstr_scope_t parent = mstr_scope_enter_sized(160);
+        (void)big(60, 'p'); /* 61 -> 64 used, 96 remaining */
+        CHECK(mstr_scope_used() == 64 && mstr_scope_remaining() == 96);
+
+        for (i = 0; i < 10; i++) {
+            mstr_scope {
+                CHECK(mstr_scope_used() == 0 && mstr_scope_remaining() == 96);
+                (void)big(88, 'c'); /* 89 -> 96 bytes: hits peak-live 160 in parent */
+                CHECK(mstr_scope_used() == 96 && mstr_scope_remaining() == 0);
+            }
+            CHECK(mstr_scope_used() == 64 && mstr_scope_remaining() == 96);
+        }
+
+        { /* Tighter child budget (48 < parent's 96) */
+            mstr_scope_t child = mstr_scope_enter_sized(48);
+            CHECK(mstr_scope_used() == 0 && mstr_scope_remaining() == 48);
+            (void)big(31, 't'); /* 32 */
+            CHECK(mstr_scope_used() == 32 && mstr_scope_remaining() == 16);
+            mstr_scope_leave(&child);
+        }
+        CHECK(mstr_scope_used() == 64 && mstr_scope_remaining() == 96);
+
+        { /* Looser child budget (200 > parent's 96) is capped by parent remaining */
+            mstr_scope_t child = mstr_scope_enter_sized(200);
+            CHECK(mstr_scope_used() == 0 && mstr_scope_remaining() == 96);
+            mstr kept = mstr_promote(&child, mstr_cat(big(25, 'm'), S("!"))); /* 26+1 -> 32 */
+            CHECK(mstr_len(kept) == 26);
+        }
+        CHECK(mstr_scope_used() == 96 && mstr_scope_remaining() == 64);
+
+        { /* Promotion reclaims child temporaries so parent is charged only for the promoted value */
+            mstr_scope_t child = mstr_scope_enter();
+            (void)big(25, 'x'); /* 32 temporary */
+            mstr v = big(25, 'y'); /* 32 retained (32 + 32 == 64 remaining while child is open) */
+            mstr p = mstr_promote(&child, v);
+            CHECK(mstr_len(p) == 25);
+        }
+        CHECK(mstr_scope_used() == 128 && mstr_scope_remaining() == 32);
+
+        { /* Promoting SSO into a tight parent consumes 0 bytes */
+            mstr_scope_t child = mstr_scope_enter();
+            mstr p = mstr_promote(&child, S("tiny"));
+            CHECK(mstr_eq(p, S("tiny")));
+        }
+        CHECK(mstr_scope_used() == 128 && mstr_scope_remaining() == 32);
+        mstr_scope_leave(&parent);
+    }
+
+#ifndef _WIN32
+    CHECK(budget_dies(0) && budget_dies(1) && budget_dies(2) && budget_dies(3) && budget_dies(4));
+#endif
+}
+
 int main(void)
 {
     test_cat();
@@ -811,6 +963,7 @@ int main(void)
     test_case_fmt_misc();
     test_iter();
     test_scopes();
+    test_sized_scopes();
 #ifndef MSTR_STRICT_SCOPE
     test_gcc_cleanup();
 #endif

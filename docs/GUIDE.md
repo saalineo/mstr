@@ -301,6 +301,45 @@ dead.** `mstr_promote` is the same call under another name.
 Manual handles: `mstr_scope_enter()` and `mstr_scope_leave(&sc)` (safe to call twice). Prefer the `mstr_scope { }`
 block when you do not need to return something.
 
+### Sized scopes and peak-live budgets
+
+Use `mstr_scope_enter_sized(max_bytes)` to cap how many arena bytes a scope (and everything it calls) may hold
+live at once:
+
+```c
+#include <assert.h>
+#include <stdio.h>
+#include "mstr.h"
+
+int main(void)
+{
+    mstr_scope_t sc = mstr_scope_enter_sized(256);      // at most 256 live arena bytes at any instant
+    for (int i = 0; i < 20; i++) {
+        mstr_scope {                                    // child scopes reuse the 256-byte peak budget
+            mstr tmp = mstr_repeat(S("ab"), 50);        // 101 -> 104 rounded bytes
+            assert(mstr_scope_used() == 104);
+            (void)tmp;
+        }                                               // freed here, so the next iteration fits
+    }
+    printf("used=%zu remaining=%zu\n", mstr_scope_used(), mstr_scope_remaining());
+    mstr_scope_leave(&sc);
+    return 0;
+}
+```
+
+Budgets follow **peak-live allocation semantics**:
+
+* **Live bytes, not cumulative total:** allocations are rounded up to 8 bytes (`len + 1` for strings `> 22`
+  bytes, `n` for `mstr_scope_alloc`). Short strings (`<= 22` bytes), `STATIC` literals, and `VIEW` slices cost
+  `0` bytes. Leaving a child scope or hopping in `MSTR_PIPE` reclaims dead intermediates and restores
+  `mstr_scope_remaining()`.
+* **Child scopes inherit parent limits:** an inner scope (whether unbounded `mstr_scope` or
+  `mstr_scope_enter_sized`) cannot push any enclosing bounded scope over its cap. `mstr_scope_used()` reports
+  live bytes in the current scope; `mstr_scope_remaining()` reports the tightest remaining capacity across the
+  current scope and its ancestors (or `(size_t)-1` if none are bounded).
+* **Promotion and overflow:** `mstr_promote` / `mstr_scope_return` reclaims child temporaries first and validates
+  that the parent has enough remaining capacity for the promoted string. Exceeding any active budget aborts.
+
 ### The implicit root scope
 
 If you create strings outside any scope, they go in a per-thread root scope that is only freed when the thread
