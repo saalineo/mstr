@@ -57,3 +57,6 @@ perf.data*
 .DS_Store
 Thumbs.db
 __pycache__/
+
+# Extra Research Related
+/research/

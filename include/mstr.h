@@ -539,29 +539,69 @@ int mstr_u8_next_(mstr *ch, mstr *it);
  * pipe, step arguments and temporaries are therefore dead after their step;
  * never keep another value created after begin. Values created before begin
  * are untouched. Do not abandon a pipe half-way, and keep it inside one scope. */
+typedef enum mstr_xf_kind {
+    MSTR_XF_TRIM_ = 1,
+    MSTR_XF_SLICE_ = 2,
+    MSTR_XF_CASE_ = 3,
+    MSTR_XF_REPL1_ = 4,
+    MSTR_XF_REPL_ = 5,
+    MSTR_XF_CAT_ = 6,
+    MSTR_XF_REPEAT_ = 7
+} mstr_xf_kind;
+#ifndef MSTR_NO_SHORT_XF
+#define XF_TRIM MSTR_XF_TRIM_
+#define XF_SLICE MSTR_XF_SLICE_
+#define XF_CASE MSTR_XF_CASE_
+#define XF_REPL1 MSTR_XF_REPL1_
+#define XF_REPL MSTR_XF_REPL_
+#define XF_CAT MSTR_XF_CAT_
+#define XF_REPEAT MSTR_XF_REPEAT_
+#endif
+
+#define MSTR_PIPE_MAX_ 10u
+
+typedef struct mstr_xf_op {
+    mstr_xf_kind kind;
+    int a, b;
+    size_t u0, u1;
+    mstr s0, s1;
+    const char *file;
+    int line;
+} mstr_xf_op;
+
 typedef struct mstr_pipe_t {
     void *chunk;
     size_t off;
     uint64_t serial;
     unsigned depth;
+    unsigned nops;
+    int queued;
+    mstr_xf_op ops[MSTR_PIPE_MAX_];
     mstr v;
 } mstr_pipe_t;
 mstr_pipe_t mstr_pipe_begin_(mstr x);
 mstr mstr_pipe_hop_(mstr_pipe_t *p, mstr step_result); /* stores and returns the new live value */
 mstr mstr_pipe_end_(mstr_pipe_t *p);
+mstr mstr_pipe_flush_(mstr_pipe_t *p);
+mstr mstr_pipe_push_trim_(mstr_pipe_t *p, int left, int right);
+mstr mstr_pipe_push_slice_(mstr_pipe_t *p, size_t begin, size_t end, const char *file, int line);
+mstr mstr_pipe_push_case_(mstr_pipe_t *p, mstr_ascii_case mode);
+mstr mstr_pipe_push_repl_(mstr_pipe_t *p, mstr from, mstr to, int all);
+mstr mstr_pipe_push_cat_(mstr_pipe_t *p, mstr suffix);
+mstr mstr_pipe_push_repeat_(mstr_pipe_t *p, size_t count);
 
-#define MSTR_PIPE_V mstr_pp_.v
-#define MSTR_P_mstr_trim mstr_trim(MSTR_PIPE_V)
-#define MSTR_P_mstr_ltrim mstr_ltrim(MSTR_PIPE_V)
-#define MSTR_P_mstr_rtrim mstr_rtrim(MSTR_PIPE_V)
-#define MSTR_P_mstr_upper mstr_upper(MSTR_PIPE_V)
-#define MSTR_P_mstr_lower mstr_lower(MSTR_PIPE_V)
-#define MSTR_P_mstr_cat(...) mstr_cat(MSTR_PIPE_V, __VA_ARGS__)
-#define MSTR_P_mstr_replace(...) mstr_replace(MSTR_PIPE_V, __VA_ARGS__)
-#define MSTR_P_mstr_replace_all(...) mstr_replace_all(MSTR_PIPE_V, __VA_ARGS__)
-#define MSTR_P_mstr_repeat(...) mstr_repeat(MSTR_PIPE_V, __VA_ARGS__)
-#define MSTR_P_mstr_slice_range(b, e) mstr_slice(MSTR_PIPE_V, b, e)
-#define MSTR_P_mstr_u8_slice_range(b, e) mstr_u8_slice(MSTR_PIPE_V, b, e)
+#define MSTR_PIPE_V mstr_pipe_flush_(&mstr_pp_)
+#define MSTR_P_mstr_trim mstr_pipe_push_trim_(&mstr_pp_, 1, 1)
+#define MSTR_P_mstr_ltrim mstr_pipe_push_trim_(&mstr_pp_, 1, 0)
+#define MSTR_P_mstr_rtrim mstr_pipe_push_trim_(&mstr_pp_, 0, 1)
+#define MSTR_P_mstr_upper mstr_pipe_push_case_(&mstr_pp_, MSTR_ASCII_UPPER)
+#define MSTR_P_mstr_lower mstr_pipe_push_case_(&mstr_pp_, MSTR_ASCII_LOWER)
+#define MSTR_P_mstr_cat(...) mstr_pipe_push_cat_(&mstr_pp_, __VA_ARGS__)
+#define MSTR_P_mstr_replace(...) mstr_pipe_push_repl_(&mstr_pp_, __VA_ARGS__, 0)
+#define MSTR_P_mstr_replace_all(...) mstr_pipe_push_repl_(&mstr_pp_, __VA_ARGS__, 1)
+#define MSTR_P_mstr_repeat(...) mstr_pipe_push_repeat_(&mstr_pp_, __VA_ARGS__)
+#define MSTR_P_mstr_slice_range(b, e) mstr_pipe_push_slice_(&mstr_pp_, (b), (e), MSTR_LOC_)
+#define MSTR_P_mstr_u8_slice_range(b, e) mstr_u8_slice(MSTR_PIPE_V, (b), (e))
 
 #define MSTR_PS_(s) (void)mstr_pipe_hop_(&mstr_pp_, MSTR_P_##s);
 #define MSTR_PS1_(a) MSTR_PS_(a)

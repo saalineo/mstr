@@ -430,6 +430,24 @@ static void d_noalloc_promote(void)
     mstr v = big(30, 'p');
     mstr_noalloc { (void)mstr_promote(&s, v); }
 }
+static void d_pipe_too_many_descriptors(void)
+{
+    mstr_scope {
+        unsigned k;
+        mstr_pipe_t p = mstr_pipe_begin_(S("  abc  "));
+        for (k = 0; k < MSTR_PIPE_MAX_; k++) (void)mstr_pipe_push_trim_(&p, 1, 1);
+        (void)mstr_pipe_push_trim_(&p, 1, 1);
+    }
+}
+static void d_pipe_fused_oob_slice(void)
+{
+    mstr_scope {
+        mstr_pipe_t p = mstr_pipe_begin_(S("hello"));
+        (void)mstr_pipe_push_case_(&p, MSTR_ASCII_UPPER);
+        (void)mstr_pipe_push_slice_(&p, 2u, 99u, __FILE__, __LINE__);
+        (void)mstr_pipe_end_(&p);
+    }
+}
 
 /* ---- corrupted metadata & uninitialized stack values ---- */
 static const char STATIC_TEXT[] = "0123456789abcdefghijklmnopqrstuvwxyz";
@@ -813,6 +831,8 @@ int main(void)
     expect_death("noalloc nested still active", d_noalloc_nested_still_active, "noalloc guard", "test_death.c:");
     expect_death("noalloc leave underflow", d_noalloc_leave_underflow, "no active noalloc guard", "test_death.c:");
     expect_death("noalloc promote copy", d_noalloc_promote, "noalloc guard", "test_death.c:");
+    expect_death("pipe descriptor max 10 exceeded", d_pipe_too_many_descriptors, "maximum of 10", NULL);
+    expect_death("pipe fused slice out of bounds", d_pipe_fused_oob_slice, "out of bounds", "test_death.c:");
     printf("%d death/validity checks, %d failed\n", g_run, g_fail);
     return g_fail != 0;
 }

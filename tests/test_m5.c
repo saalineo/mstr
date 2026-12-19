@@ -399,10 +399,17 @@ static int pipe_dies(int which)
                     (void)mstr_pipe_hop_(&p, mstr_upper(p.v));
                 }
             }
-        } else { /* 0-hop end after scope exit */
+        } else if (which == 3) { /* 0-hop end after scope exit */
             mstr_pipe_t p;
             mstr_scope { p = mstr_pipe_begin_(S("hello")); }
             (void)mstr_pipe_end_(&p);
+        } else { /* >10 descriptors exceeds MSTR_PIPE_MAX_ */
+            mstr_scope {
+                unsigned k;
+                mstr_pipe_t p = mstr_pipe_begin_(S("  abc  "));
+                for (k = 0; k < MSTR_PIPE_MAX_; k++) (void)mstr_pipe_push_trim_(&p, 1, 1);
+                (void)mstr_pipe_push_trim_(&p, 1, 1);
+            }
         }
         _exit(0);
     }
@@ -410,6 +417,140 @@ static int pipe_dies(int which)
     return WIFSIGNALED(st) && WTERMSIG(st) == SIGABRT;
 }
 #endif
+
+static mstr custom_wrap(mstr v, mstr pfx, mstr sfx) { return mstr_cat(mstr_cat(pfx, v), sfx); }
+static mstr custom_rev_bytes(mstr v)
+{
+    size_t n = mstr_len(v), i;
+    const char *s = mstr_ptr(&v);
+    char *d = (char *)mstr_scope_alloc(n + 1u);
+    for (i = 0; i < n; i++) d[i] = s[n - 1u - i];
+    d[n] = '\0';
+    return mstr_from_n(d, n);
+}
+#ifdef MSTR_PIPE
+#define MSTR_P_custom_wrap(pfx, sfx) custom_wrap(MSTR_PIPE_V, pfx, sfx)
+#define MSTR_P_custom_rev_bytes custom_rev_bytes(MSTR_PIPE_V)
+#endif
+
+static void test_pipe_descriptors_and_ordering(void)
+{
+    mstr_scope {
+        /* 1. Descriptor construction for all 7 built-in XF_* kinds */
+        mstr_pipe_t p = mstr_pipe_begin_(S("  abCDab  "));
+        CHECK(p.nops == 0u && p.queued == 0);
+        (void)mstr_pipe_push_trim_(&p, 1, 1);
+        (void)mstr_pipe_push_slice_(&p, 0u, 6u, __FILE__, __LINE__);
+        (void)mstr_pipe_push_case_(&p, MSTR_ASCII_UPPER);
+        (void)mstr_pipe_push_repl_(&p, S("A"), S("X"), 1);          /* -> XF_REPL1 */
+        (void)mstr_pipe_push_repl_(&p, S("XB"), S("yz"), 0);        /* -> XF_REPL */
+        (void)mstr_pipe_push_cat_(&p, S("!"));                      /* -> XF_CAT */
+        (void)mstr_pipe_push_repeat_(&p, 2u);                       /* -> XF_REPEAT */
+        CHECK(p.nops == 7u && p.queued == 1);
+        CHECK(p.ops[0].kind == XF_TRIM && p.ops[0].a == 1 && p.ops[0].b == 1);
+        CHECK(p.ops[1].kind == XF_SLICE && p.ops[1].u0 == 0u && p.ops[1].u1 == 6u);
+        CHECK(p.ops[2].kind == XF_CASE && p.ops[2].a == (int)MSTR_ASCII_UPPER);
+        CHECK(p.ops[3].kind == XF_REPL1 && p.ops[3].a == 'A' && p.ops[3].b == 'X');
+        CHECK(p.ops[4].kind == XF_REPL && p.ops[4].a == 0 && mstr_eq(p.ops[4].s0, S("XB")) && mstr_eq(p.ops[4].s1, S("yz")));
+        CHECK(p.ops[5].kind == XF_CAT && mstr_eq(p.ops[5].s0, S("!")));
+        CHECK(p.ops[6].kind == XF_REPEAT && p.ops[6].u0 == 2u);
+        mstr res = mstr_pipe_end_(&p);
+        CHECK(p.nops == 0u && p.queued == 0);
+        CHECK(mstr_eq(res, S("yzCDXB!yzCDXB!")));
+
+        /* 2. Exactly 10 descriptors succeed; >10 aborts in pipe_dies(4) */
+        {
+            unsigned k;
+            mstr_pipe_t p10 = mstr_pipe_begin_(S("  ab  "));
+            for (k = 0; k < MSTR_PIPE_MAX_; k++) (void)mstr_pipe_push_case_(&p10, (k & 1u) ? MSTR_ASCII_LOWER : MSTR_ASCII_UPPER);
+            CHECK(p10.nops == MSTR_PIPE_MAX_);
+            CHECK(mstr_eq(mstr_pipe_end_(&p10), S("  ab  ")));
+            CHECK(p10.nops == 0u);
+        }
+
+        /* 3. Non-commutative operation ordering */
+        {
+            /* REPL1('x' -> ' ') then TRIM removes newly created spaces; TRIM then REPL1(' ' -> '_') does not. */
+            mstr_pipe_t a = mstr_pipe_begin_(S("xxhello_worldxx"));
+            (void)mstr_pipe_push_repl_(&a, S("x"), S(" "), 1);
+            (void)mstr_pipe_push_trim_(&a, 1, 1);
+            CHECK(mstr_eq(mstr_pipe_end_(&a), S("hello_world")));
+
+            mstr_pipe_t b = mstr_pipe_begin_(S("  hello world  "));
+            (void)mstr_pipe_push_trim_(&b, 1, 1);
+            (void)mstr_pipe_push_repl_(&b, S(" "), S("_"), 1);
+            CHECK(mstr_eq(mstr_pipe_end_(&b), S("hello_world")));
+
+            /* CASE(UPPER) then REPL1('A' -> '!') differs from REPL1('A' -> '!') then CASE(UPPER). */
+            mstr_pipe_t c1 = mstr_pipe_begin_(S("aAbBcC"));
+            (void)mstr_pipe_push_case_(&c1, MSTR_ASCII_UPPER);
+            (void)mstr_pipe_push_repl_(&c1, S("A"), S("!"), 1);
+            CHECK(mstr_eq(mstr_pipe_end_(&c1), S("!!BBCC")));
+
+            mstr_pipe_t c2 = mstr_pipe_begin_(S("aAbBcC"));
+            (void)mstr_pipe_push_repl_(&c2, S("A"), S("!"), 1);
+            (void)mstr_pipe_push_case_(&c2, MSTR_ASCII_UPPER);
+            CHECK(mstr_eq(mstr_pipe_end_(&c2), S("A!BBCC")));
+        }
+
+        /* 4. Custom fallback via explicit flush + hop */
+        {
+            mstr_pipe_t pf = mstr_pipe_begin_(S("  hello_world_long_enough_to_alloc  "));
+            (void)mstr_pipe_push_trim_(&pf, 1, 1);
+            (void)mstr_pipe_push_case_(&pf, MSTR_ASCII_UPPER);
+            mstr flushed = mstr_pipe_flush_(&pf);
+            (void)mstr_pipe_hop_(&pf, custom_wrap(flushed, S("["), S("]")));
+            (void)mstr_pipe_push_repl_(&pf, S("_"), S("-"), 1);
+            mstr rev_in = mstr_pipe_flush_(&pf);
+            (void)mstr_pipe_hop_(&pf, custom_rev_bytes(rev_in));
+            CHECK(mstr_eq(mstr_pipe_end_(&pf), S("]COLLA-OT-HGUONE-GNOL-DLROW-OLLEH[")));
+        }
+    }
+
+#ifdef MSTR_PIPE
+    mstr_scope {
+        /* 10-step MSTR_PIPE combining all built-in descriptor categories */
+        mstr in = S("  Alpha Beta Gamma Delta  ");
+        mstr got10 = MSTR_PIPE(in, mstr_ltrim, mstr_rtrim, mstr_upper,
+                               mstr_replace_all(S("A"), S("@")), mstr_lower,
+                               mstr_cat(S("-end")), mstr_replace(S("@"), S("at")),
+                               mstr_repeat(2), mstr_slice_range(1, 35),
+                               mstr_replace_all(S("-"), S("_")));
+        mstr exp10 = mstr_replace_all(
+            mstr_slice(
+                mstr_repeat(
+                    mstr_replace(
+                        mstr_cat(
+                            mstr_lower(
+                                mstr_replace_all(
+                                    mstr_upper(mstr_rtrim(mstr_ltrim(in))),
+                                    S("A"), S("@"))),
+                            S("-end")),
+                        S("@"), S("at")),
+                    2),
+                1, 35),
+            S("-"), S("_"));
+        CHECK(mstr_eq(got10, exp10));
+
+        /* Custom pipeline fallback interleaved before, between, and after built-in descriptors */
+        mstr src = S("   Alpha Beta Gamma Delta Epsilon   ");
+        size_t before = mstr_debug_arena_used_();
+        mstr mix = MSTR_PIPE(src, mstr_trim, mstr_upper, custom_wrap(S("<<"), S(">>")),
+                             mstr_replace_all(S(" "), S("_")), custom_rev_bytes, mstr_lower);
+        size_t used = mstr_debug_arena_used_() - before;
+        mstr exp_mix = mstr_lower(custom_rev_bytes(mstr_replace_all(
+            custom_wrap(mstr_upper(mstr_trim(src)), S("<<"), S(">>")), S(" "), S("_"))));
+        CHECK(mstr_eq(mix, exp_mix));
+        CHECK(used == ((mstr_len(mix) + 1u + 7u) & ~(size_t)7u));
+
+        /* mstr_u8_slice_range fallback interleaved with built-in descriptors */
+        mstr u8mix = MSTR_PIPE(BYTES("  \xC3\xA9t\xC3\xA9 \xE6\x97\xA5\xE6\x9C\xAC_long_tail_string  "),
+                               mstr_trim, mstr_u8_slice_range(0, 6), mstr_upper,
+                               mstr_cat(S("!")), custom_wrap(S("["), S("]")));
+        CHECK(mstr_eq(u8mix, BYTES("[\xC3\xA9T\xC3\xA9 \xE6\x97\xA5\xE6\x9C\xAC!]")));
+    }
+#endif
+}
 
 static void test_pipe_scopes(void)
 {
@@ -447,7 +588,7 @@ static void test_pipe_scopes(void)
         }
     }
 #ifndef _WIN32
-    CHECK(pipe_dies(0) && pipe_dies(1) && pipe_dies(2) && pipe_dies(3));
+    CHECK(pipe_dies(0) && pipe_dies(1) && pipe_dies(2) && pipe_dies(3) && pipe_dies(4));
 #endif
 }
 
@@ -472,6 +613,7 @@ int main(void)
 #endif
     test_pipe_property();
     test_pipe_scopes();
+    test_pipe_descriptors_and_ordering();
     printf("%d checks, %d failed\n", g_run, g_fail);
     return g_fail != 0;
 }

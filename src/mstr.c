@@ -3958,6 +3958,125 @@ static void pipe_validate_scope_(const tstate *t, const mstr_pipe_t *p, const ch
     }
 }
 
+static mstr pipe_commit_at_(tstate *t, chunk **mark_chunk, size_t *mark_off, mstr r, const char *op_name)
+{
+    chunk *b = *mark_chunk, *c, *pool;
+    unsigned st = mstr_state(&r);
+    size_t n = 0, sz;
+    const char *src = 0;
+    char *dest;
+    int copy = 0;
+    if ((st == MSTR_REGION || st == MSTR_VIEW) && !mstr_is_box_view_(&r) && mstr_serial_(&r) != 0) {
+        src = mstr_ptr(&r);
+        n = mstr_len(r);
+        copy = above_mark(t, b, *mark_off, src);
+    }
+    pool = rewind_detach(t, b, *mark_off); /* drops the dead input and all step temporaries */
+    if (!copy) { /* SSO, STATIC, or bytes that live below the mark: nothing to keep */
+        release_list(t, pool);
+        return r;
+    }
+    sz = round8(add_(n, 1u));
+    enforce_noalloc_(t, op_name);
+    enforce_budget_at_(t, t->depth, sz, t->live_bytes, 0, 0, op_name);
+    c = t->cur;
+    if (!c || c->cap - c->used < sz) { /* no room at the mark: continue in a fresh chunk */
+        chunk *nc = chunk_take(t, sz, &pool);
+        nc->prev = c;
+        t->cur = c = nc;
+        *mark_chunk = nc;
+        *mark_off = 0;
+    }
+    dest = cdata(c) + c->used;
+    if (dest != src) memmove(dest, src, n); /* overlap-safe; the source stays intact in `pool` until now */
+    dest[n] = '\0';
+    c->used += sz;
+    t->live_bytes += sz;
+    release_list(t, pool);
+    return mstr_make_long_(MSTR_REGION, dest, n, t->depth, t->frames[t->depth].serial);
+}
+
+static int pipe_op_is_fusible_(mstr_xf_kind k)
+{
+    return k == MSTR_XF_TRIM_ || k == MSTR_XF_SLICE_ || k == MSTR_XF_CASE_ || k == MSTR_XF_REPL1_;
+}
+
+static mstr pipe_exec_fused_run_(mstr cur, const mstr_xf_op *ops, unsigned count)
+{
+    unsigned char map[256];
+    int has_map = 0;
+    const char *base = mstr_ptr(&cur);
+    size_t lo = 0, hi = mstr_len(cur), out_len, first, j;
+    unsigned k, c;
+
+    for (c = 0; c < 256u; c++) map[c] = (unsigned char)c;
+
+    for (k = 0; k < count; k++) {
+        const mstr_xf_op *op = &ops[k];
+        if (op->kind == MSTR_XF_TRIM_) {
+            if (!has_map) {
+                size_t tb = 0, te = 0;
+                trim_bounds_(base + lo, hi - lo, op->a, op->b, &tb, &te);
+                hi = lo + te;
+                lo += tb;
+            } else {
+                if (op->a) while (lo < hi && is_ws_((char)map[(unsigned char)base[lo]])) lo++;
+                if (op->b) while (hi > lo && is_ws_((char)map[(unsigned char)base[hi - 1u]])) hi--;
+            }
+        } else if (op->kind == MSTR_XF_SLICE_) {
+            size_t cur_len = hi - lo;
+            if (op->u0 > op->u1 || op->u1 > cur_len) {
+                mstr_fail_(op->file, op->line, "mstr_slice: range out of bounds");
+            }
+            hi = lo + op->u1;
+            lo += op->u0;
+        } else if (op->kind == MSTR_XF_CASE_) {
+            unsigned char lo_ch = (op->a == (int)MSTR_ASCII_UPPER) ? (unsigned char)'a' : (unsigned char)'A';
+            for (c = 0; c < 256u; c++) {
+                if ((unsigned)(map[c] - lo_ch) < 26u) map[c] ^= 0x20u;
+            }
+            has_map = 1;
+        } else if (op->kind == MSTR_XF_REPL1_) {
+            unsigned char f1 = (unsigned char)op->a;
+            unsigned char t1 = (unsigned char)op->b;
+            for (c = 0; c < 256u; c++) {
+                if (map[c] == f1) map[c] = t1;
+            }
+            has_map = 1;
+        }
+    }
+
+    out_len = hi - lo;
+    if (out_len == 0u) return mstr_empty();
+    if (out_len <= MSTR_SSO_MAX) {
+        mstr out = mstr_empty();
+        if (!has_map) {
+            mstr_copy_small_(out.b, base + lo, out_len);
+        } else {
+            for (j = 0; j < out_len; j++) out.b[j] = map[(unsigned char)base[lo + j]];
+        }
+        out.b[MSTR_TAG_] = (unsigned char)(out_len << 2);
+        return out;
+    }
+
+    first = out_len;
+    if (has_map) {
+        for (j = 0; j < out_len; j++) {
+            unsigned char ch = (unsigned char)base[lo + j];
+            if (map[ch] != ch) { first = j; break; }
+        }
+    }
+    if (first == out_len) return mstr_sub_(&cur, lo, out_len);
+
+    {
+        mstr out;
+        char *d = new_(out_len, &out);
+        if (first) memcpy(d, base + lo, first);
+        for (j = first; j < out_len; j++) d[j] = (char)map[(unsigned char)base[lo + j]];
+        return out;
+    }
+}
+
 mstr_pipe_t mstr_pipe_begin_(mstr x)
 {
     tstate *t = ts_get();
@@ -3967,58 +4086,174 @@ mstr_pipe_t mstr_pipe_begin_(mstr x)
     p.off = t->cur ? t->cur->used : 0;
     p.serial = t->frames[t->depth].serial;
     p.depth = t->depth;
+    p.nops = 0;
+    p.queued = 0;
     p.v = x;
     return p;
+}
+
+static mstr_xf_op *pipe_push_slot_(mstr_pipe_t *p, const char *fn)
+{
+    tstate *t = ts_get();
+    mstr_xf_op *op;
+    pipe_validate_scope_(t, p, fn);
+    if (p->nops >= MSTR_PIPE_MAX_) mstr_fail_(0, 0, "mstr_pipe: descriptor count exceeds maximum of 10");
+    op = &p->ops[p->nops++];
+    memset(op, 0, sizeof *op);
+    p->queued = 1;
+    return op;
+}
+
+mstr mstr_pipe_push_trim_(mstr_pipe_t *p, int left, int right)
+{
+    mstr_xf_op *op = pipe_push_slot_(p, "mstr_pipe_push_trim_");
+    op->kind = MSTR_XF_TRIM_;
+    op->a = left;
+    op->b = right;
+    return mstr_empty();
+}
+
+mstr mstr_pipe_push_slice_(mstr_pipe_t *p, size_t begin, size_t end, const char *file, int line)
+{
+    mstr_xf_op *op = pipe_push_slot_(p, "mstr_pipe_push_slice_");
+    op->kind = MSTR_XF_SLICE_;
+    op->u0 = begin;
+    op->u1 = end;
+    op->file = file;
+    op->line = line;
+    return mstr_empty();
+}
+
+mstr mstr_pipe_push_case_(mstr_pipe_t *p, mstr_ascii_case mode)
+{
+    mstr_xf_op *op = pipe_push_slot_(p, "mstr_pipe_push_case_");
+    op->kind = MSTR_XF_CASE_;
+    op->a = (int)mode;
+    return mstr_empty();
+}
+
+mstr mstr_pipe_push_repl_(mstr_pipe_t *p, mstr from, mstr to, int all)
+{
+    mstr_xf_op *op = pipe_push_slot_(p, "mstr_pipe_push_repl_");
+    MSTR_VALIDATE_(&from);
+    MSTR_VALIDATE_(&to);
+    if (all && mstr_len(from) == 1u && mstr_len(to) == 1u) {
+        op->kind = MSTR_XF_REPL1_;
+        op->a = (int)(unsigned char)mstr_ptr(&from)[0];
+        op->b = (int)(unsigned char)mstr_ptr(&to)[0];
+    } else {
+        op->kind = MSTR_XF_REPL_;
+        op->a = all;
+        op->s0 = from;
+        op->s1 = to;
+    }
+    return mstr_empty();
+}
+
+mstr mstr_pipe_push_cat_(mstr_pipe_t *p, mstr suffix)
+{
+    mstr_xf_op *op = pipe_push_slot_(p, "mstr_pipe_push_cat_");
+    MSTR_VALIDATE_(&suffix);
+    op->kind = MSTR_XF_CAT_;
+    op->s0 = suffix;
+    return mstr_empty();
+}
+
+mstr mstr_pipe_push_repeat_(mstr_pipe_t *p, size_t count)
+{
+    mstr_xf_op *op = pipe_push_slot_(p, "mstr_pipe_push_repeat_");
+    op->kind = MSTR_XF_REPEAT_;
+    op->u0 = count;
+    return mstr_empty();
+}
+
+mstr mstr_pipe_flush_(mstr_pipe_t *p)
+{
+    tstate *t = ts_get();
+    unsigned nops, idx = 0;
+    chunk *arg_chunk;
+    size_t arg_off;
+    mstr cur;
+    pipe_validate_scope_(t, p, "mstr_pipe_flush_");
+    p->queued = 0;
+    nops = p->nops;
+    if (nops == 0u) return p->v;
+
+    /* Preserve any step arguments allocated above p->off until all ops finish. */
+    arg_chunk = t->cur;
+    arg_off = t->cur ? t->cur->used : 0u;
+    cur = p->v;
+
+    while (idx < nops) {
+        const mstr_xf_op *op = &p->ops[idx];
+        if (op->kind == MSTR_XF_TRIM_ && op->a && op->b &&
+            idx + 2u < nops && p->ops[idx + 1u].kind == MSTR_XF_CASE_ &&
+            p->ops[idx + 2u].kind == MSTR_XF_REPL_ && p->ops[idx + 2u].a) {
+            cur = mstr_trim_case_replace_all(cur, (mstr_ascii_case)p->ops[idx + 1u].a,
+                                             p->ops[idx + 2u].s0, p->ops[idx + 2u].s1);
+            idx += 3u;
+        } else if (op->kind == MSTR_XF_TRIM_ && op->a && op->b &&
+                   idx + 1u < nops && p->ops[idx + 1u].kind == MSTR_XF_REPL_ &&
+                   p->ops[idx + 1u].a) {
+            cur = mstr_trim_case_replace_all(cur, MSTR_ASCII_KEEP,
+                                             p->ops[idx + 1u].s0, p->ops[idx + 1u].s1);
+            idx += 2u;
+        } else if (pipe_op_is_fusible_(op->kind)) {
+            unsigned end = idx + 1u;
+            while (end < nops && pipe_op_is_fusible_(p->ops[end].kind)) end++;
+            cur = pipe_exec_fused_run_(cur, &p->ops[idx], end - idx);
+            idx = end;
+        } else if (op->kind == MSTR_XF_REPL_) {
+            cur = op->a ? mstr_replace_all(cur, op->s0, op->s1) : mstr_replace(cur, op->s0, op->s1);
+            idx++;
+        } else if (op->kind == MSTR_XF_CAT_) {
+            cur = mstr_cat(cur, op->s0);
+            idx++;
+        } else if (op->kind == MSTR_XF_REPEAT_) {
+            cur = mstr_repeat(cur, op->u0);
+            idx++;
+        } else {
+            mstr_fail_(0, 0, "mstr_pipe_flush_: unknown pipeline descriptor");
+        }
+        if (idx < nops) cur = pipe_commit_at_(t, &arg_chunk, &arg_off, cur, "mstr_pipe_flush_");
+    }
+
+    p->nops = 0;
+    {
+        chunk *bm = (chunk *)p->chunk;
+        size_t boff = p->off;
+        p->v = pipe_commit_at_(t, &bm, &boff, cur, "mstr_pipe_flush_");
+        p->chunk = bm;
+        p->off = boff;
+    }
+    return p->v;
 }
 
 mstr mstr_pipe_hop_(mstr_pipe_t *p, mstr r)
 {
     tstate *t = ts_get();
-    chunk *b, *c, *pool;
-    unsigned st;
-    size_t n = 0, sz;
-    const char *src = 0;
-    char *dest;
-    int copy = 0;
+    chunk *bm;
+    size_t boff;
     pipe_validate_scope_(t, p, "mstr_pipe_hop_");
+    if (p->queued) {
+        p->queued = 0;
+        return p->v;
+    }
+    p->nops = 0;
     MSTR_VALIDATE_(&r);
-    b = (chunk *)p->chunk;
-    st = mstr_state(&r);
-    if ((st == MSTR_REGION || st == MSTR_VIEW) && !mstr_is_box_view_(&r) && mstr_serial_(&r) != 0) {
-        src = mstr_ptr(&r);
-        n = mstr_len(r);
-        copy = above_mark(t, b, p->off, src);
-    }
-    pool = rewind_detach(t, b, p->off); /* drops the dead input and all step temporaries */
-    if (!copy) { /* SSO, STATIC, or bytes that live below the mark: nothing to keep */
-        release_list(t, pool);
-        p->v = r;
-        return r;
-    }
-    sz = round8(add_(n, 1u));
-    enforce_noalloc_(t, "mstr_pipe_hop_");
-    enforce_budget_at_(t, t->depth, sz, t->live_bytes, 0, 0, "mstr_pipe_hop_");
-    c = t->cur;
-    if (!c || c->cap - c->used < sz) { /* no room at the mark: continue in a fresh chunk */
-        chunk *nc = chunk_take(t, sz, &pool);
-        nc->prev = c;
-        t->cur = c = nc;
-        p->chunk = nc;
-        p->off = 0;
-    }
-    dest = cdata(c) + c->used;
-    if (dest != src) memmove(dest, src, n); /* overlap-safe; the source stays intact in `pool` until now */
-    dest[n] = '\0';
-    c->used += sz;
-    t->live_bytes += sz;
-    release_list(t, pool);
-    p->v = mstr_make_long_(MSTR_REGION, dest, n, t->depth, t->frames[t->depth].serial);
+    bm = (chunk *)p->chunk;
+    boff = p->off;
+    p->v = pipe_commit_at_(t, &bm, &boff, r, "mstr_pipe_hop_");
+    p->chunk = bm;
+    p->off = boff;
     return p->v;
 }
 
 mstr mstr_pipe_end_(mstr_pipe_t *p)
 {
-    pipe_validate_scope_(ts_get(), p, "mstr_pipe_end_");
+    tstate *t = ts_get();
+    pipe_validate_scope_(t, p, "mstr_pipe_end_");
+    if (p->nops > 0u) return mstr_pipe_flush_(p);
     return p->v;
 }
 
