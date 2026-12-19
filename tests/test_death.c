@@ -259,6 +259,84 @@ static void d_promote_with_open_inner(void)
     (void)mstr_promote(&outer, S("x"));
 }
 
+/* ---- pipeline scope ownership & cross-scope misuse ---- */
+static void d_pipe_after_scope_exit(void)
+{
+    mstr_pipe_t p;
+    mstr_scope { p = mstr_pipe_begin_(S("  hello  ")); }
+    (void)mstr_pipe_hop_(&p, mstr_upper(S("world")));
+}
+static void d_pipe_same_depth_reused(void)
+{
+    mstr_pipe_t p;
+    mstr_scope { p = mstr_pipe_begin_(S("hello")); }
+    mstr_scope {
+        (void)big(50, 'b');
+        (void)mstr_pipe_hop_(&p, big(40, 'c'));
+    }
+}
+static void d_pipe_end_after_scope_exit(void)
+{
+    mstr_pipe_t p;
+    mstr_scope { p = mstr_pipe_begin_(S("hello")); }
+    (void)mstr_pipe_end_(&p);
+}
+static void d_pipe_after_thread_cleanup(void)
+{
+    mstr_pipe_t p = mstr_pipe_begin_(S("root"));
+    mstr_thread_cleanup();
+    (void)mstr_pipe_hop_(&p, mstr_upper(S("root")));
+}
+static void d_pipe_cross_scope_inner(void)
+{
+    mstr_scope {
+        mstr_pipe_t p = mstr_pipe_begin_(big(40, 'a'));
+        mstr_scope {
+            (void)big(40, 'b');
+            (void)mstr_pipe_hop_(&p, mstr_upper(p.v));
+        }
+    }
+}
+static void d_pipe_cross_scope_end(void)
+{
+    mstr_scope {
+        mstr_pipe_t p = mstr_pipe_begin_(big(40, 'a'));
+        mstr_scope { (void)mstr_pipe_end_(&p); }
+    }
+}
+static mstr_pipe_t g_pipe;
+static void *pipe_producer(void *arg)
+{
+    (void)arg;
+    mstr_scope_t s = mstr_scope_enter();
+    g_pipe = mstr_pipe_begin_(S("from-worker"));
+    (void)s;
+    return 0;
+}
+static void d_pipe_cross_thread(void)
+{
+    pthread_t th;
+    pthread_create(&th, 0, pipe_producer, 0);
+    pthread_join(th, 0);
+    (void)mstr_pipe_hop_(&g_pipe, S("main"));
+}
+static void d_pipe_null_hop(void)
+{
+    (void)mstr_pipe_hop_(NULL, S("x"));
+}
+static void d_pipe_uninit_zero(void)
+{
+    mstr_pipe_t p;
+    memset(&p, 0, sizeof p);
+    (void)mstr_pipe_hop_(&p, S("x"));
+}
+static void d_pipe_uninit_aa(void)
+{
+    mstr_pipe_t p;
+    memset(&p, 0xAA, sizeof p);
+    (void)mstr_pipe_hop_(&p, S("x"));
+}
+
 /* ---- corrupted metadata & uninitialized stack values ---- */
 static const char STATIC_TEXT[] = "0123456789abcdefghijklmnopqrstuvwxyz";
 
@@ -525,6 +603,14 @@ static void test_valid_uses(void)
         }
         mstr_scope_leave(&sc); /* still idempotent after subsequent scopes reused the depth */
     }
+    mstr_scope { /* valid pipeline inside one scope, plus inner scope entered & left before hop */
+        mstr_pipe_t p = mstr_pipe_begin_(big(40, 'a'));
+        mstr suffix = S("");
+        mstr_scope_t inner = mstr_scope_enter();
+        suffix = mstr_promote(&inner, big(30, 'z'));
+        (void)mstr_pipe_hop_(&p, mstr_cat(mstr_upper(p.v), suffix));
+        CHECK(mstr_len(mstr_pipe_end_(&p)) == 70);
+    }
     mstr_box_free(&sb);
     mstr_box_free(&hb);
     mstr_share_release(sh);
@@ -601,6 +687,16 @@ int main(void)
     expect_death("stack uninit box unbox", d_stack_uninit_box_unbox, "invalid or uninitialized box", NULL);
     expect_death("stack uninit box free", d_stack_uninit_box_free, "invalid or uninitialized box", NULL);
     expect_death("small box corrupted", d_small_box_corrupted, "not NUL-terminated", NULL);
+    expect_death("pipe hop after scope exit", d_pipe_after_scope_exit, "used after enclosing scope ended", "test_death.c:");
+    expect_death("pipe same depth reused", d_pipe_same_depth_reused, "used after enclosing scope ended", "test_death.c:");
+    expect_death("pipe end after scope exit", d_pipe_end_after_scope_exit, "used after enclosing scope ended", "test_death.c:");
+    expect_death("pipe after thread cleanup", d_pipe_after_thread_cleanup, "used after enclosing scope ended", NULL);
+    expect_death("pipe cross-scope inner hop", d_pipe_cross_scope_inner, "cross-scope pipeline misuse", "test_death.c:");
+    expect_death("pipe cross-scope inner end", d_pipe_cross_scope_end, "cross-scope pipeline misuse", "test_death.c:");
+    expect_death("pipe cross-thread hop", d_pipe_cross_thread, "different thread", NULL);
+    expect_death("pipe null hop", d_pipe_null_hop, "null pointer", NULL);
+    expect_death("pipe zero-init hop", d_pipe_uninit_zero, "uninitialized pipeline", NULL);
+    expect_death("pipe 0xAA-init hop", d_pipe_uninit_aa, "used after enclosing scope ended", NULL);
     printf("%d death/validity checks, %d failed\n", g_run, g_fail);
     return g_fail != 0;
 }

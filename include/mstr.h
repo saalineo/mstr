@@ -500,6 +500,8 @@ int mstr_u8_next_(mstr *ch, mstr *it);
 typedef struct mstr_pipe_t {
     void *chunk;
     size_t off;
+    uint64_t serial;
+    unsigned depth;
     mstr v;
 } mstr_pipe_t;
 mstr_pipe_t mstr_pipe_begin_(mstr x);

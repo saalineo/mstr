@@ -3817,12 +3817,46 @@ static int above_mark(const tstate *t, const chunk *b, size_t off, const char *p
     return 0;
 }
 
+static void pipe_validate_scope_(const tstate *t, const mstr_pipe_t *p, const char *fn)
+{
+    char msg[192];
+    if (!p) {
+        snprintf(msg, sizeof msg, "%s: null pointer", fn);
+        mstr_fail_(0, 0, msg);
+    }
+    if (p->serial == 0) {
+        snprintf(msg, sizeof msg, "%s: invalid or uninitialized pipeline", fn);
+        mstr_fail_(0, 0, msg);
+    }
+    if (p->depth > t->depth || t->frames[p->depth].serial != p->serial) {
+#ifdef MSTR_CHECKED
+        if (t->ring[p->serial % RING_SIZE].serial == p->serial) {
+            const ringent *re = &t->ring[p->serial % RING_SIZE];
+            snprintf(msg, sizeof msg, "%s: pipeline used after enclosing scope ended (depth %u)", fn, p->depth);
+            mstr_fail_(re->file, re->line, msg);
+        }
+#endif
+        snprintf(msg, sizeof msg,
+                 "%s: pipeline used after enclosing scope ended, or on a different thread (depth %u, serial %llu)",
+                 fn, p->depth, (unsigned long long)p->serial);
+        mstr_fail_(0, 0, msg);
+    }
+    if (t->depth != p->depth) {
+        snprintf(msg, sizeof msg, "%s: cross-scope pipeline misuse (started at depth %u, used at depth %u)",
+                 fn, p->depth, t->depth);
+        mstr_fail_(t->frames[t->depth].file, t->frames[t->depth].line, msg);
+    }
+}
+
 mstr_pipe_t mstr_pipe_begin_(mstr x)
 {
     tstate *t = ts_get();
     mstr_pipe_t p;
+    MSTR_VALIDATE_(&x);
     p.chunk = t->cur;
     p.off = t->cur ? t->cur->used : 0;
+    p.serial = t->frames[t->depth].serial;
+    p.depth = t->depth;
     p.v = x;
     return p;
 }
@@ -3830,13 +3864,16 @@ mstr_pipe_t mstr_pipe_begin_(mstr x)
 mstr mstr_pipe_hop_(mstr_pipe_t *p, mstr r)
 {
     tstate *t = ts_get();
-    chunk *b = (chunk *)p->chunk, *c, *pool;
-    unsigned st = mstr_state(&r);
+    chunk *b, *c, *pool;
+    unsigned st;
     size_t n = 0, sz;
     const char *src = 0;
     char *dest;
     int copy = 0;
+    pipe_validate_scope_(t, p, "mstr_pipe_hop_");
     MSTR_VALIDATE_(&r);
+    b = (chunk *)p->chunk;
+    st = mstr_state(&r);
     if ((st == MSTR_REGION || st == MSTR_VIEW) && !mstr_is_box_view_(&r) && mstr_serial_(&r) != 0) {
         src = mstr_ptr(&r);
         n = mstr_len(r);
@@ -3866,7 +3903,11 @@ mstr mstr_pipe_hop_(mstr_pipe_t *p, mstr r)
     return p->v;
 }
 
-mstr mstr_pipe_end_(mstr_pipe_t *p) { return p->v; }
+mstr mstr_pipe_end_(mstr_pipe_t *p)
+{
+    pipe_validate_scope_(ts_get(), p, "mstr_pipe_end_");
+    return p->v;
+}
 
 mstr_stats mstr_stats_get_(void) { return ts_get()->stats; }
 void mstr_stats_reset_(void) { memset(&ts_get()->stats, 0, sizeof(mstr_stats)); }

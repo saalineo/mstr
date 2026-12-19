@@ -371,6 +371,86 @@ static void test_pipe_property(void)
     }
 }
 
+#ifndef _WIN32
+static int pipe_dies(int which)
+{
+    pid_t pid;
+    int st = 0;
+    fflush(NULL);
+    pid = fork();
+    if (pid == 0) {
+        if (!freopen("/dev/null", "w", stderr)) _exit(2);
+        if (which == 0) { /* hop after scope exit */
+            mstr_pipe_t p;
+            mstr_scope { p = mstr_pipe_begin_(S("  hello  ")); }
+            (void)mstr_pipe_hop_(&p, mstr_upper(S("world")));
+        } else if (which == 1) { /* hop after sibling scope reuses same depth */
+            mstr_pipe_t p;
+            mstr_scope { p = mstr_pipe_begin_(S("hello")); }
+            mstr_scope {
+                (void)mstr_repeat(S("x"), 40);
+                (void)mstr_pipe_hop_(&p, mstr_repeat(S("y"), 30));
+            }
+        } else if (which == 2) { /* cross-scope misuse: outer pipe hopped inside inner scope */
+            mstr_scope {
+                mstr_pipe_t p = mstr_pipe_begin_(mstr_repeat(S("ab "), 12));
+                mstr_scope {
+                    (void)mstr_repeat(S("z"), 40);
+                    (void)mstr_pipe_hop_(&p, mstr_upper(p.v));
+                }
+            }
+        } else { /* 0-hop end after scope exit */
+            mstr_pipe_t p;
+            mstr_scope { p = mstr_pipe_begin_(S("hello")); }
+            (void)mstr_pipe_end_(&p);
+        }
+        _exit(0);
+    }
+    waitpid(pid, &st, 0);
+    return WIFSIGNALED(st) && WTERMSIG(st) == SIGABRT;
+}
+#endif
+
+static void test_pipe_scopes(void)
+{
+    { /* valid pipeline in the implicit root scope (depth 0) */
+        mstr_pipe_t p = mstr_pipe_begin_(S("  root scope pipeline value  "));
+        (void)mstr_pipe_hop_(&p, mstr_trim(p.v));
+        (void)mstr_pipe_hop_(&p, mstr_upper(p.v));
+        CHECK(mstr_eq(mstr_pipe_end_(&p), S("ROOT SCOPE PIPELINE VALUE")));
+    }
+    mstr_scope {
+        mstr outer = mstr_repeat(S("  ab "), 10);
+        mstr_scope {
+            /* valid inner pipeline operating on an outer-scope value */
+            mstr_pipe_t p = mstr_pipe_begin_(outer);
+            (void)mstr_pipe_hop_(&p, mstr_trim(p.v));
+            (void)mstr_pipe_hop_(&p, mstr_upper(p.v));
+            CHECK(mstr_eq(mstr_pipe_end_(&p), mstr_upper(mstr_trim(outer))));
+        }
+        { /* valid outer pipeline with a nested inner scope entered and exited between hops */
+            mstr_pipe_t p = mstr_pipe_begin_(outer);
+            mstr suffix = S("");
+            mstr_scope_t inner = mstr_scope_enter();
+            suffix = mstr_promote(&inner, mstr_repeat(S("!"), 25));
+            (void)mstr_pipe_hop_(&p, mstr_cat(mstr_trim(p.v), suffix));
+            (void)mstr_pipe_hop_(&p, mstr_upper(p.v));
+            CHECK(mstr_eq(mstr_pipe_end_(&p), mstr_upper(mstr_cat(mstr_trim(outer), mstr_repeat(S("!"), 25)))));
+        }
+        { /* two explicit pipelines in the same scope */
+            mstr_pipe_t p1 = mstr_pipe_begin_(S("  same scope outer  "));
+            mstr_pipe_t p2 = mstr_pipe_begin_(S("  same scope inner  "));
+            mstr r2 = mstr_pipe_end_((mstr_pipe_hop_(&p2, mstr_upper(mstr_trim(p2.v))), &p2));
+            (void)mstr_pipe_hop_(&p1, mstr_cat(mstr_trim(p1.v), S("!")));
+            CHECK(mstr_eq(r2, S("SAME SCOPE INNER")));
+            CHECK(mstr_eq(mstr_pipe_end_(&p1), S("same scope outer!")));
+        }
+    }
+#ifndef _WIN32
+    CHECK(pipe_dies(0) && pipe_dies(1) && pipe_dies(2) && pipe_dies(3));
+#endif
+}
+
 int main(void)
 {
 #ifdef _WIN32
@@ -391,6 +471,7 @@ int main(void)
     test_pipe_chunks();
 #endif
     test_pipe_property();
+    test_pipe_scopes();
     printf("%d checks, %d failed\n", g_run, g_fail);
     return g_fail != 0;
 }
