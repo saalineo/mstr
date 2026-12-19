@@ -4001,6 +4001,12 @@ static int pipe_op_is_fusible_(mstr_xf_kind k)
     return k == MSTR_XF_TRIM_ || k == MSTR_XF_SLICE_ || k == MSTR_XF_CASE_ || k == MSTR_XF_REPL1_;
 }
 
+static int pipe_op_is_pull_compat_(mstr_xf_kind k)
+{
+    return k == MSTR_XF_CASE_ || k == MSTR_XF_REPL1_ || k == MSTR_XF_SLICE_ ||
+           k == MSTR_XF_CAT_ || k == MSTR_XF_REPEAT_;
+}
+
 static mstr pipe_exec_fused_run_(mstr cur, const mstr_xf_op *ops, unsigned count)
 {
     unsigned char map[256];
@@ -4167,6 +4173,132 @@ mstr mstr_pipe_push_repeat_(mstr_pipe_t *p, size_t count)
     return mstr_empty();
 }
 
+static void pipe_copy_mapped_(char *d, const char *s, size_t n, int has_map, const unsigned char *map)
+{
+    size_t i;
+    if (!n) return;
+    if (!has_map) {
+        memcpy(d, s, n);
+    } else {
+        for (i = 0u; i < n; i++) d[i] = (char)map[(unsigned char)s[i]];
+    }
+}
+
+static void pipe_eval_into_buf_(mstr base_val, const mstr_xf_op *ops, const size_t *lens,
+                                unsigned k, size_t req_b, size_t req_e,
+                                char *d, int has_map, const unsigned char *map)
+{
+    const mstr_xf_op *op;
+    size_t need = req_e - req_b;
+    if (need == 0u) return;
+    if (k == 0u) {
+        pipe_copy_mapped_(d, mstr_ptr(&base_val) + req_b, need, has_map, map);
+        return;
+    }
+    op = &ops[k - 1u];
+
+    if (op->kind == MSTR_XF_SLICE_) {
+        pipe_eval_into_buf_(base_val, ops, lens, k - 1u, op->u0 + req_b, op->u0 + req_e, d, has_map, map);
+        return;
+    }
+    if (op->kind == MSTR_XF_CASE_ || op->kind == MSTR_XF_REPL1_) {
+        unsigned char map2[256];
+        unsigned c;
+        for (c = 0u; c < 256u; c++) map2[c] = has_map ? map[c] : (unsigned char)c;
+        /* Compose downstream `map` after this operation: map2[c] = map[op(c)]. */
+        if (op->kind == MSTR_XF_CASE_) {
+            unsigned char lo_ch = (op->a == (int)MSTR_ASCII_UPPER) ? (unsigned char)'a' : (unsigned char)'A';
+            for (c = 0u; c < 26u; c++) {
+                unsigned char src = (unsigned char)(lo_ch + c);
+                unsigned char mapped = (unsigned char)(src ^ 0x20u);
+                map2[src] = has_map ? map[mapped] : mapped;
+            }
+        } else {
+            unsigned char f1 = (unsigned char)op->a;
+            unsigned char t1 = (unsigned char)op->b;
+            map2[f1] = has_map ? map[t1] : t1;
+        }
+        pipe_eval_into_buf_(base_val, ops, lens, k - 1u, req_b, req_e, d, 1, map2);
+        return;
+    }
+    if (op->kind == MSTR_XF_CAT_) {
+        size_t left_len = lens[k - 1u];
+        if (req_e <= left_len) {
+            pipe_eval_into_buf_(base_val, ops, lens, k - 1u, req_b, req_e, d, has_map, map);
+        } else if (req_b >= left_len) {
+            pipe_copy_mapped_(d, mstr_ptr(&op->s0) + (req_b - left_len), need, has_map, map);
+        } else {
+            size_t ln = left_len - req_b;
+            pipe_eval_into_buf_(base_val, ops, lens, k - 1u, req_b, left_len, d, has_map, map);
+            pipe_copy_mapped_(d + ln, mstr_ptr(&op->s0), req_e - left_len, has_map, map);
+        }
+        return;
+    }
+    if (op->kind == MSTR_XF_REPEAT_) {
+        size_t unit_len = lens[k - 1u];
+        size_t start_off = req_b % unit_len;
+        if (need <= unit_len - start_off) {
+            pipe_eval_into_buf_(base_val, ops, lens, k - 1u, start_off, start_off + need, d, has_map, map);
+        } else if (need < unit_len) {
+            size_t first_n = unit_len - start_off;
+            pipe_eval_into_buf_(base_val, ops, lens, k - 1u, start_off, unit_len, d, has_map, map);
+            pipe_eval_into_buf_(base_val, ops, lens, k - 1u, 0u, need - first_n, d + first_n, has_map, map);
+        } else {
+            size_t first_n = unit_len - start_off;
+            size_t pos = unit_len;
+            pipe_eval_into_buf_(base_val, ops, lens, k - 1u, start_off, unit_len, d, has_map, map);
+            if (start_off > 0u) {
+                pipe_eval_into_buf_(base_val, ops, lens, k - 1u, 0u, start_off, d + first_n, has_map, map);
+            }
+            while (pos < need) {
+                size_t chunk_n = (pos < need - pos) ? pos : (need - pos);
+                memcpy(d + pos, d, chunk_n);
+                pos += chunk_n;
+            }
+        }
+        return;
+    }
+    mstr_fail_(0, 0, "mstr_pipe: unsupported descriptor in demand slice");
+}
+
+static mstr pipe_exec_pull_slice_(mstr base_val, const mstr_xf_op *ops, unsigned count)
+{
+    size_t lens[MSTR_PIPE_MAX_ + 1u];
+    size_t out_len;
+    unsigned k;
+    mstr out;
+    char *d;
+    lens[0] = mstr_len(base_val);
+    for (k = 0u; k < count; k++) {
+        const mstr_xf_op *op = &ops[k];
+        if (op->kind == MSTR_XF_CASE_ || op->kind == MSTR_XF_REPL1_) {
+            lens[k + 1u] = lens[k];
+        } else if (op->kind == MSTR_XF_SLICE_) {
+            if (op->u0 > op->u1 || op->u1 > lens[k]) {
+                mstr_fail_(op->file, op->line, "mstr_slice: range out of bounds");
+            }
+            lens[k + 1u] = op->u1 - op->u0;
+        } else if (op->kind == MSTR_XF_CAT_) {
+            lens[k + 1u] = add_(lens[k], mstr_len(op->s0));
+        } else if (op->kind == MSTR_XF_REPEAT_) {
+            lens[k + 1u] = mul_(lens[k], op->u0);
+        } else {
+            mstr_fail_(0, 0, "mstr_pipe: unsupported descriptor in length pass");
+        }
+    }
+    out_len = lens[count];
+    if (out_len == 0u) return mstr_empty();
+    if (out_len <= MSTR_SSO_MAX) {
+        out = mstr_empty();
+        d = (char *)out.b;
+        out.b[MSTR_TAG_] = (unsigned char)(out_len << 2);
+    } else {
+        d = new_(out_len, &out);
+    }
+    pipe_eval_into_buf_(base_val, ops, lens, count, 0u, out_len, d, 0, 0);
+    return out;
+}
+
 mstr mstr_pipe_flush_(mstr_pipe_t *p)
 {
     tstate *t = ts_get();
@@ -4184,11 +4316,45 @@ mstr mstr_pipe_flush_(mstr_pipe_t *p)
     arg_off = t->cur ? t->cur->used : 0u;
     cur = p->v;
 
+    /* Push leading trim/slice operations directly onto the input range (0 alloc). */
+    {
+        size_t in_b = 0u, in_e = mstr_len(cur);
+        const char *in_p = mstr_ptr(&cur);
+        while (idx < nops && (p->ops[idx].kind == MSTR_XF_TRIM_ || p->ops[idx].kind == MSTR_XF_SLICE_)) {
+            const mstr_xf_op *op = &p->ops[idx];
+            if (op->kind == MSTR_XF_TRIM_) {
+                size_t tb = 0u, te = 0u;
+                trim_bounds_(in_p + in_b, in_e - in_b, op->a, op->b, &tb, &te);
+                in_e = in_b + te;
+                in_b += tb;
+            } else {
+                size_t clen = in_e - in_b;
+                if (op->u0 > op->u1 || op->u1 > clen) {
+                    mstr_fail_(op->file, op->line, "mstr_slice: range out of bounds");
+                }
+                in_e = in_b + op->u1;
+                in_b += op->u0;
+            }
+            idx++;
+        }
+        if (in_b > 0u || in_e < mstr_len(cur)) cur = mstr_sub_(&cur, in_b, in_e - in_b);
+    }
+
     while (idx < nops) {
         const mstr_xf_op *op = &p->ops[idx];
-        if (op->kind == MSTR_XF_TRIM_ && op->a && op->b &&
-            idx + 2u < nops && p->ops[idx + 1u].kind == MSTR_XF_CASE_ &&
-            p->ops[idx + 2u].kind == MSTR_XF_REPL_ && p->ops[idx + 2u].a) {
+        unsigned pull_end = idx, last_slice = nops;
+        if (pipe_op_is_pull_compat_(op->kind)) {
+            while (pull_end < nops && pipe_op_is_pull_compat_(p->ops[pull_end].kind)) {
+                if (p->ops[pull_end].kind == MSTR_XF_SLICE_) last_slice = pull_end;
+                pull_end++;
+            }
+        }
+        if (last_slice < nops) {
+            cur = pipe_exec_pull_slice_(cur, &p->ops[idx], last_slice + 1u - idx);
+            idx = last_slice + 1u;
+        } else if (op->kind == MSTR_XF_TRIM_ && op->a && op->b &&
+                   idx + 2u < nops && p->ops[idx + 1u].kind == MSTR_XF_CASE_ &&
+                   p->ops[idx + 2u].kind == MSTR_XF_REPL_ && p->ops[idx + 2u].a) {
             cur = mstr_trim_case_replace_all(cur, (mstr_ascii_case)p->ops[idx + 1u].a,
                                              p->ops[idx + 2u].s0, p->ops[idx + 2u].s1);
             idx += 3u;
@@ -4196,6 +4362,12 @@ mstr mstr_pipe_flush_(mstr_pipe_t *p)
                    idx + 1u < nops && p->ops[idx + 1u].kind == MSTR_XF_REPL_ &&
                    p->ops[idx + 1u].a) {
             cur = mstr_trim_case_replace_all(cur, MSTR_ASCII_KEEP,
+                                             p->ops[idx + 1u].s0, p->ops[idx + 1u].s1);
+            idx += 2u;
+        } else if (idx > 0u && p->ops[idx - 1u].kind == MSTR_XF_TRIM_ && p->ops[idx - 1u].a && p->ops[idx - 1u].b &&
+                   op->kind == MSTR_XF_CASE_ && idx + 1u < nops &&
+                   p->ops[idx + 1u].kind == MSTR_XF_REPL_ && p->ops[idx + 1u].a) {
+            cur = mstr_trim_case_replace_all(cur, (mstr_ascii_case)op->a,
                                              p->ops[idx + 1u].s0, p->ops[idx + 1u].s1);
             idx += 2u;
         } else if (pipe_op_is_fusible_(op->kind)) {

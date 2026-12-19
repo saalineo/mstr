@@ -592,6 +592,102 @@ static void test_pipe_scopes(void)
 #endif
 }
 
+static void test_pipe_push_pull(void)
+{
+    /* 1. Explicit repeat -> upper -> cat -> slice without materializing unused regions (portable + GNU) */
+    mstr_scope {
+        mstr_scope_t bounded = mstr_scope_enter_sized(128);
+        /* 4 * 100000 = 400KB virtual repeat; 14B SSO slice must use 0 arena bytes! */
+        mstr_noalloc {
+            mstr_pipe_t p = mstr_pipe_begin_(S("seed"));
+            (void)mstr_pipe_push_repeat_(&p, 100000u);
+            (void)mstr_pipe_push_case_(&p, MSTR_ASCII_UPPER);
+            (void)mstr_pipe_push_cat_(&p, S("-end"));
+            (void)mstr_pipe_push_slice_(&p, 399990u, 400004u, __FILE__, __LINE__);
+            CHECK(mstr_eq(mstr_pipe_end_(&p), S("EDSEEDSEED-end")));
+        }
+        CHECK(mstr_scope_used() == 0u);
+
+        /* 44B > SSO slice across repeat -> upper -> cat -> slice stays under 128B peak-live budget */
+        {
+            mstr_pipe_t p = mstr_pipe_begin_(S("seed"));
+            (void)mstr_pipe_push_repeat_(&p, 100000u);
+            (void)mstr_pipe_push_case_(&p, MSTR_ASCII_UPPER);
+            (void)mstr_pipe_push_cat_(&p, S("-end"));
+            (void)mstr_pipe_push_slice_(&p, 399960u, 400004u, __FILE__, __LINE__);
+            mstr r = mstr_pipe_end_(&p);
+            CHECK(mstr_len(r) == 44u);
+            CHECK(mstr_eq(mstr_slice(r, 0u, 8u), S("SEEDSEED")));
+            CHECK(mstr_eq(mstr_slice(r, 38u, 44u), S("ED-end")));
+        }
+        CHECK(mstr_scope_used() == 48u);
+        mstr_scope_leave(&bounded);
+    }
+
+    /* 2. Leading trim/slice push + mid-chain slice + whitespace-exposing replacement barrier */
+    mstr_scope {
+        /* Leading trim + slice pushed onto large input: 0 arena bytes */
+        mstr big_in = mstr_cat(mstr_repeat(S(" "), 40), mstr_cat(mstr_repeat(S("abcd"), 30), mstr_repeat(S("\t"), 40)));
+        size_t before = mstr_debug_arena_used_();
+        mstr_noalloc {
+            mstr_pipe_t p = mstr_pipe_begin_(big_in);
+            (void)mstr_pipe_push_trim_(&p, 1, 1);
+            (void)mstr_pipe_push_slice_(&p, 5u, 15u, __FILE__, __LINE__);
+            CHECK(mstr_eq(mstr_pipe_end_(&p), S("bcdabcdabc")));
+        }
+        CHECK(mstr_debug_arena_used_() == before);
+
+        /* Whitespace-exposing replacement before trim + slice must NOT let slice skip trim! */
+        {
+            mstr_pipe_t p = mstr_pipe_begin_(S("xxhello_worldxx"));
+            (void)mstr_pipe_push_repl_(&p, S("x"), S(" "), 1);
+            (void)mstr_pipe_push_trim_(&p, 1, 1);
+            (void)mstr_pipe_push_slice_(&p, 0u, 5u, __FILE__, __LINE__);
+            CHECK(mstr_eq(mstr_pipe_end_(&p), S("hello")));
+        }
+        {
+            mstr_pipe_t p = mstr_pipe_begin_(S("xxhello_worldxx"));
+            (void)mstr_pipe_push_repl_(&p, S("x"), S(" "), 0); /* XF_REPL (first match) */
+            (void)mstr_pipe_push_trim_(&p, 1, 1);
+            (void)mstr_pipe_push_slice_(&p, 0u, 6u, __FILE__, __LINE__);
+            CHECK(mstr_eq(mstr_pipe_end_(&p), S("xhello")));
+        }
+    }
+
+#ifdef MSTR_PIPE
+    mstr_scope {
+        /* repeat -> upper -> cat -> slice with MSTR_PIPE syntax inside mstr_noalloc / sized scope */
+        mstr_scope_t b = mstr_scope_enter_sized(96);
+        mstr_noalloc {
+            mstr r1 = MSTR_PIPE(S("seed"), mstr_repeat(100000), mstr_upper, mstr_cat(S("-end")),
+                                mstr_slice_range(399990, 400004));
+            CHECK(mstr_eq(r1, S("EDSEEDSEED-end")));
+
+            /* Slice landing exclusively in cat suffix skips upstream repeat/upper materialization */
+            mstr r2 = MSTR_PIPE(S("seed"), mstr_repeat(100000), mstr_upper, mstr_cat(S("-end-tail")),
+                                mstr_slice_range(400000, 400009));
+            CHECK(mstr_eq(r2, S("-end-tail")));
+
+            /* Wrap-around sub-unit slice from huge long unit materializes only the tiny slice */
+            mstr unit = S("0123456789abcdefghijABCDEFGHIJ0123456789"); /* 40 bytes */
+            mstr r3 = MSTR_PIPE(unit, mstr_repeat(50000), mstr_lower, mstr_slice_range(35, 45));
+            CHECK(mstr_eq(r3, S("5678901234")));
+        }
+        /* Mid-chain slice in repeat -> slice -> upper -> cat */
+        mstr r4 = MSTR_PIPE(S("ab"), mstr_repeat(50000), mstr_slice_range(1, 31), mstr_upper, mstr_cat(S("!")));
+        CHECK(mstr_len(r4) == 31u && mstr_ptr(&r4)[0] == 'B' && mstr_ptr(&r4)[30] == '!');
+        CHECK(mstr_scope_used() == 32u);
+
+        /* Whitespace-exposing replacement + trim + slice preserves exact semantics */
+        mstr ws1 = MSTR_PIPE(S("aahellobb"), mstr_replace_all(S("a"), S(" ")), mstr_trim, mstr_slice_range(1, 5));
+        CHECK(mstr_eq(ws1, S("ello")));
+        mstr ws2 = MSTR_PIPE(S("  abhello  "), mstr_replace_all(S("ab"), S("  ")), mstr_trim, mstr_slice_range(0, 5));
+        CHECK(mstr_eq(ws2, S("hello")));
+        mstr_scope_leave(&b);
+    }
+#endif
+}
+
 int main(void)
 {
 #ifdef _WIN32
@@ -614,6 +710,7 @@ int main(void)
     test_pipe_property();
     test_pipe_scopes();
     test_pipe_descriptors_and_ordering();
+    test_pipe_push_pull();
     printf("%d checks, %d failed\n", g_run, g_fail);
     return g_fail != 0;
 }

@@ -1355,11 +1355,75 @@ static size_t w13_mb_count_1k_m(long iters) { return w13_mstr_count(g_w13_mb_1k_
 static size_t w13_mb_count_16k_sc(long iters) { return w13_scalar_count(g_w13_mb_16k_m, iters); }
 static size_t w13_mb_count_16k_m(long iters) { return w13_mstr_count(g_w13_mb_16k_m, iters); }
 
+/* ================= W14: push/pull pipeline fusion allocation reduction ================= */
+static size_t w14_nested_sso(void)
+{
+    size_t acc = 0;
+    mstr_scope {
+        mstr r = mstr_slice(mstr_cat(mstr_upper(mstr_repeat(S("seed"), 10000)), S("-end")), 39990, 40004);
+        acc = mstr_len(r) + (size_t)(unsigned char)mstr_ptr(&r)[0];
+    }
+    return acc;
+}
+static size_t w14_pipe_sso(void)
+{
+    size_t acc = 0;
+    mstr_scope {
+        mstr r = MSTR_PIPE(S("seed"), mstr_repeat(10000), mstr_upper, mstr_cat(S("-end")), mstr_slice_range(39990, 40004));
+        acc = mstr_len(r) + (size_t)(unsigned char)mstr_ptr(&r)[0];
+    }
+    return acc;
+}
+static size_t w14_nested_long(void)
+{
+    size_t acc = 0;
+    mstr_scope {
+        mstr r = mstr_slice(mstr_cat(mstr_upper(mstr_repeat(S("seed"), 10000)), S("-end")), 39960, 40004);
+        acc = mstr_len(r) + (size_t)(unsigned char)mstr_ptr(&r)[0];
+    }
+    return acc;
+}
+static size_t w14_pipe_long(void)
+{
+    size_t acc = 0;
+    mstr_scope {
+        mstr r = MSTR_PIPE(S("seed"), mstr_repeat(10000), mstr_upper, mstr_cat(S("-end")), mstr_slice_range(39960, 40004));
+        acc = mstr_len(r) + (size_t)(unsigned char)mstr_ptr(&r)[0];
+    }
+    return acc;
+}
+typedef size_t (*w14_fn)(void);
+
 /* ================= harness ================= */
 typedef size_t (*w1_fn)(const char *, char *, size_t);
 typedef size_t (*w2_fn)(const char *);
 typedef size_t (*w3_fn)(long);
 typedef struct { const char *name; double ns, mallocs, bytes, bumps, bumpbytes, retained; } row;
+
+static row run_w14(const char *name, w14_fn f, long iters)
+{
+    row r;
+    double best = 1e30;
+    int rep;
+    long i;
+    unsigned long long m0, b0;
+    mstr_stats s0;
+    for (i = 0; i < 200; i++) g_sink += f();
+    for (rep = 0; rep < 5; rep++) {
+        double t0 = now_ns(), t1;
+        for (i = 0; i < iters; i++) g_sink += f();
+        t1 = now_ns();
+        if ((t1 - t0) / (double)iters < best) best = (t1 - t0) / (double)iters;
+    }
+    m0 = g_mallocs; b0 = g_bytes; mstr_stats_reset_();
+    for (i = 0; i < 100; i++) g_sink += f();
+    s0 = mstr_stats_get_();
+    r.name = name; r.ns = best;
+    r.mallocs = (double)(g_mallocs - m0) / 100.0; r.bytes = (double)(g_bytes - b0) / 100.0;
+    r.bumps = (double)s0.bumps / 100.0; r.bumpbytes = (double)s0.bytes / 100.0;
+    r.retained = 0;
+    return r;
+}
 
 static row run_w1(const char *name, w1_fn f, int is_mstr, size_t retained)
 {
@@ -1698,7 +1762,7 @@ int main(int argc, char **argv)
     mstr_allocator a;
     char ref[512], got[512];
     size_t rn, gn, i;
-    row r1[6], r2[6];
+    row r1[6], r2[6], r14[4];
     w3_row r3[6], r4[7], r5[6], r6[4], r7[4], r8[4], r9[4], r10[4], r11[4], r12[8], r13[9];
     w1_fn f1[6] = {w1_malloc_steps, w1_malloc_fused, w1_sds, w1_mstr_nested, w1_mstr_pipe, w1_mstr_fused};
     w2_fn f2[6] = {w2_mstr_each, w2_mstr_each_prebuilt, w2_mstr_split, w2_sds, w2_malloc_dup, w2_malloc_scan};
@@ -1814,6 +1878,15 @@ int main(int argc, char **argv)
     r13[7] = run_w4("u8_count: multibyte (1KB)", w13_mb_count_1k_sc, w13_mb_count_1k_m);
     r13[8] = run_w4_n("u8_count: multibyte (16KB)", w13_mb_count_16k_sc, w13_mb_count_16k_m, 20000);
     print_w13(r13, 9, md);
+    if (w14_nested_sso() != w14_pipe_sso() || w14_nested_long() != w14_pipe_long()) {
+        fprintf(stderr, "W14 mismatch\n");
+        return 1;
+    }
+    r14[0] = run_w14("nested: repeat->slice 14B", w14_nested_sso, 5000);
+    r14[1] = run_w14("MSTR_PIPE: repeat->slice 14B", w14_pipe_sso, 200000);
+    r14[2] = run_w14("nested: repeat->slice 44B", w14_nested_long, 5000);
+    r14[3] = run_w14("MSTR_PIPE: repeat->slice 44B", w14_pipe_long, 200000);
+    print_rows("W14: push/pull fusion (repeat(10k)->upper->cat->slice)", r14, 4, md, 0);
     free(g_w12_ooc_buf);
     return g_sink == 0;
 }
