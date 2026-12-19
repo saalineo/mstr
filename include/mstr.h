@@ -377,6 +377,35 @@ static inline void mstr_scope_cleanup_(mstr_scope_t *s) { mstr_scope_leave(s); }
          mstr_once_; mstr_scope_leave(&mstr_sc_), mstr_once_ = 0)
 #endif
 
+/* No-allocation guard for hot loops and callbacks: forbids arena allocations
+ * while active on the calling thread (SSO, STATIC, zero-copy VIEWs, and query
+ * operations remain valid). Guards nest; leaving without an active guard
+ * aborts. Prefer `mstr_noalloc { ... }` so break/return/goto clean up
+ * automatically (on compilers with cleanup support; strict C / MSVC leaves at
+ * block end). Checks are active in MSTR_CHECKED and release builds. */
+void mstr_noalloc_enter_(const char *file, int line);
+void mstr_noalloc_leave_(const char *file, int line);
+#define mstr_noalloc_enter() mstr_noalloc_enter_(MSTR_LOC_)
+#define mstr_noalloc_leave() mstr_noalloc_leave_(MSTR_LOC_)
+
+#ifdef MSTR_HAVE_CLEANUP_
+static inline void mstr_noalloc_cleanup_(int *active)
+{
+    if (*active) {
+        *active = 0;
+        mstr_noalloc_leave_((const char *)0, 0);
+    }
+}
+#define mstr_noalloc                                                            \
+    for (int mstr_na_ __attribute__((cleanup(mstr_noalloc_cleanup_))) =         \
+             (mstr_noalloc_enter(), 1), *mstr_na_once_ = &mstr_na_;           \
+         mstr_na_once_; mstr_na_once_ = 0)
+#else
+#define mstr_noalloc                                                            \
+    for (int mstr_na_ = (mstr_noalloc_enter(), 1); mstr_na_;                    \
+         mstr_noalloc_leave(), mstr_na_ = 0)
+#endif
+
 /* iteration (zero allocation) 
  * mstr_each(tok, s, delim) { ... }: tokens are slices of s (SSO or VIEW).
  * Policy: "a,b,,c" -> "a" "b" "" "c"; "" -> one empty token; empty delim ->

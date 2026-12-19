@@ -77,6 +77,14 @@ LONG   [ ptr:8 ][ len:8 ][ depth:2 | serial:5 ][ tag ]
   `mstr_promote_` rewinds the child first and validates parent remaining capacity
   before committing the promoted value. SSO, `STATIC`, and `VIEW` slices use 0 arena
   bytes. Exceeding any active budget aborts via `mstr_fail_`.
+* **No-allocation guard (`mstr_noalloc`):** `tstate.noalloc_depth` (plus `noalloc_file`
+  and `noalloc_line`) tracks active guards per thread. `mstr_noalloc_enter()` /
+  `mstr_noalloc_leave()` nest via counter increment/decrement (underflow aborts), and
+  `mstr_noalloc { ... }` uses `__attribute__((cleanup))` when available so `break`,
+  `return`, and `goto` clean up automatically. Enforced in `arena_alloc` (and arena
+  writes in `mstr_promote_` / `mstr_pipe_hop_`) in both release and `MSTR_CHECKED`
+  builds to catch accidental allocations inside hot loops and callbacks while leaving
+  SSO, `STATIC`, `VIEW`, and query operations valid.
 * **Promote ends the scope.** `mstr_promote(&s, v)` rewinds to the child's
   bookmark and memmoves `v` down, so the scope is closed afterwards (leave
   becomes a no-op) and `mstr_scope_return` is the same call. A copy is needed

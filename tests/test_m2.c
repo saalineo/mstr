@@ -956,6 +956,110 @@ static void test_sized_scopes(void)
 #endif
 }
 
+#ifndef _WIN32
+static int noalloc_dies(int which)
+{
+    pid_t pid;
+    int st = 0;
+    fflush(NULL);
+    pid = fork();
+    if (pid == 0) {
+        if (!freopen("/dev/null", "w", stderr)) _exit(2);
+        if (which == 0) {
+            mstr_noalloc_enter();
+            (void)mstr_scope_alloc(16);
+            mstr_noalloc_leave();
+        } else if (which == 1) {
+            mstr_scope {
+                mstr_noalloc { (void)big(30, 'a'); }
+            }
+        } else if (which == 2) {
+            mstr_scope {
+                mstr_noalloc_enter();
+                mstr_noalloc_enter();
+                mstr_noalloc_leave(); /* outer guard still active */
+                (void)big(30, 'b');
+                mstr_noalloc_leave();
+            }
+        } else {
+            mstr_noalloc_leave(); /* underflow */
+        }
+        _exit(0);
+    }
+    waitpid(pid, &st, 0);
+    return WIFSIGNALED(st) && WTERMSIG(st) == SIGABRT;
+}
+#endif
+
+#ifndef MSTR_STRICT_SCOPE
+static mstr noalloc_early_return(int which)
+{
+    mstr_noalloc {
+        mstr s = mstr_cat(S("early"), S("-ret"));
+        if (which == 1) return s;
+        mstr_noalloc {
+            mstr inner = mstr_trim(S("  nested  "));
+            if (which == 2) return inner;
+            if (which == 3) break;
+        }
+        if (which == 4) goto out;
+    }
+    return S("normal");
+out:
+    return S("goto");
+}
+#endif
+
+static void test_noalloc_guards(void)
+{
+    mstr_scope {
+        mstr src = mstr_cat(big(25, 'a'), S(",bbb,ccc"));
+        size_t before = mstr_debug_arena_used_();
+        size_t toks = 0;
+
+        /* Zero-allocation operations succeed inside mstr_noalloc. */
+        mstr_noalloc {
+            mstr lit = S("static string longer than twenty-two bytes");
+            mstr sso = mstr_cat(S("hi"), S("!"));
+            mstr vw = mstr_slice(src, 0, 26);
+            mstr noop = mstr_lower(src);
+            mstr_each(tok, src, S(",")) {
+                toks += mstr_len(tok) > 0 ? 1u : 0u;
+            }
+            CHECK(mstr_len(lit) == 42 && mstr_eq(sso, S("hi!")) && mstr_len(vw) == 26);
+            CHECK(mstr_ptr(&noop) == mstr_ptr(&src) && toks == 3u);
+            CHECK(strcmp(MSTR_CSTR(lit), mstr_ptr(&lit)) == 0);
+        }
+        CHECK(mstr_debug_arena_used_() == before);
+
+        /* Nested manual guards restore allocation only when outermost leaves. */
+        mstr_noalloc_enter();
+        mstr_noalloc_enter();
+        CHECK(mstr_eq(mstr_trim(S("  ok  ")), S("ok")));
+        mstr_noalloc_leave();
+        CHECK(mstr_eq(mstr_cat(S("a"), S("b")), S("ab")));
+        mstr_noalloc_leave();
+
+        /* Allocations work normally once all guards have exited. */
+        CHECK(mstr_len(big(32, 'z')) == 32);
+
+#ifndef MSTR_STRICT_SCOPE
+        /* Early return, break, and goto out of mstr_noalloc clean up the guard. */
+        CHECK(mstr_eq(noalloc_early_return(1), S("early-ret")));
+        CHECK(mstr_len(big(32, '1')) == 32);
+        CHECK(mstr_eq(noalloc_early_return(2), S("nested")));
+        CHECK(mstr_len(big(32, '2')) == 32);
+        CHECK(mstr_eq(noalloc_early_return(3), S("normal")));
+        CHECK(mstr_len(big(32, '3')) == 32);
+        CHECK(mstr_eq(noalloc_early_return(4), S("goto")));
+        CHECK(mstr_len(big(32, '4')) == 32);
+#endif
+    }
+#ifndef _WIN32
+    CHECK(noalloc_dies(0) && noalloc_dies(1) && noalloc_dies(2) && noalloc_dies(3));
+#endif
+}
+
 int main(void)
 {
     test_cat();
@@ -964,6 +1068,7 @@ int main(void)
     test_iter();
     test_scopes();
     test_sized_scopes();
+    test_noalloc_guards();
 #ifndef MSTR_STRICT_SCOPE
     test_gcc_cleanup();
 #endif

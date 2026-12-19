@@ -389,6 +389,48 @@ static void d_budget_after_promote_exceeded(void)
     mstr_scope_leave(&parent);
 }
 
+/* ---- noalloc guard ---- */
+static void d_noalloc_scope_alloc(void)
+{
+    mstr_noalloc_enter();
+    (void)mstr_scope_alloc(8);
+    mstr_noalloc_leave();
+}
+static void d_noalloc_long_str(void)
+{
+    mstr_scope {
+        mstr_noalloc { (void)big(30, 'a'); }
+    }
+}
+static void d_noalloc_cstr_view(void)
+{
+    mstr_scope {
+        mstr s = big(40, 'v');
+        mstr vw = mstr_slice(s, 2, 35);
+        mstr_noalloc { (void)MSTR_CSTR(vw); }
+    }
+}
+static void d_noalloc_nested_still_active(void)
+{
+    mstr_scope {
+        mstr_noalloc_enter();
+        mstr_noalloc_enter();
+        mstr_noalloc_leave();
+        (void)big(30, 'n');
+        mstr_noalloc_leave();
+    }
+}
+static void d_noalloc_leave_underflow(void)
+{
+    mstr_noalloc_leave();
+}
+static void d_noalloc_promote(void)
+{
+    mstr_scope_t s = mstr_scope_enter();
+    mstr v = big(30, 'p');
+    mstr_noalloc { (void)mstr_promote(&s, v); }
+}
+
 /* ---- corrupted metadata & uninitialized stack values ---- */
 static const char STATIC_TEXT[] = "0123456789abcdefghijklmnopqrstuvwxyz";
 
@@ -663,6 +705,16 @@ static void test_valid_uses(void)
         (void)mstr_pipe_hop_(&p, mstr_cat(mstr_upper(p.v), suffix));
         CHECK(mstr_len(mstr_pipe_end_(&p)) == 70);
     }
+    mstr_scope { /* valid non-allocating ops inside nested noalloc guard */
+        mstr s = big(40, 'g');
+        mstr_noalloc {
+            mstr_noalloc {
+                CHECK(mstr_len(mstr_slice(s, 1, 30)) == 29);
+                CHECK(mstr_eq(mstr_cat(S("a"), S("b")), S("ab")));
+            }
+        }
+        CHECK(mstr_len(big(30, 'h')) == 30);
+    }
     mstr_box_free(&sb);
     mstr_box_free(&hb);
     mstr_share_release(sh);
@@ -755,6 +807,12 @@ int main(void)
     expect_death("sized tighter child exceeded", d_budget_tighter_child_exceeded, "budget exceeded", "test_death.c:");
     expect_death("sized looser child exceeds parent", d_budget_looser_child_exceeds_parent, "budget exceeded", "test_death.c:");
     expect_death("sized parent exceeded after promote", d_budget_after_promote_exceeded, "budget exceeded", "test_death.c:");
+    expect_death("noalloc scope_alloc", d_noalloc_scope_alloc, "noalloc guard", "test_death.c:");
+    expect_death("noalloc long string", d_noalloc_long_str, "noalloc guard", "test_death.c:");
+    expect_death("noalloc cstr view copy", d_noalloc_cstr_view, "noalloc guard", "test_death.c:");
+    expect_death("noalloc nested still active", d_noalloc_nested_still_active, "noalloc guard", "test_death.c:");
+    expect_death("noalloc leave underflow", d_noalloc_leave_underflow, "no active noalloc guard", "test_death.c:");
+    expect_death("noalloc promote copy", d_noalloc_promote, "noalloc guard", "test_death.c:");
     printf("%d death/validity checks, %d failed\n", g_run, g_fail);
     return g_fail != 0;
 }

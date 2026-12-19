@@ -129,6 +129,9 @@ typedef struct tstate {
     size_t live_bytes;
     frame *frames; /* frames[d] describes the scope at depth d; 0 = root */
     unsigned cap, depth;
+    unsigned noalloc_depth;
+    const char *noalloc_file;
+    int noalloc_line;
     uint64_t counter, block_end;
     uint64_t box_key, box_key_end;
     int inited, warned_root;
@@ -383,6 +386,37 @@ static void enforce_budget_at_(const tstate *t, unsigned max_depth, size_t sz, s
     }
 }
 
+static void enforce_noalloc_(const tstate *t, const char *op)
+{
+    if (t->noalloc_depth > 0) {
+        char msg[160];
+        snprintf(msg, sizeof msg, "%s: arena allocation forbidden inside active noalloc guard", op);
+        mstr_fail_(t->noalloc_file, t->noalloc_line, msg);
+    }
+}
+
+void mstr_noalloc_enter_(const char *file, int line)
+{
+    tstate *t = ts_get();
+    if (t->noalloc_depth == (unsigned)-1) mstr_fail_(file, line, "mstr_noalloc_enter: guard nesting overflow");
+    if (t->noalloc_depth == 0) {
+        t->noalloc_file = file;
+        t->noalloc_line = line;
+    }
+    t->noalloc_depth++;
+}
+
+void mstr_noalloc_leave_(const char *file, int line)
+{
+    tstate *t = ts_get();
+    if (t->noalloc_depth == 0) mstr_fail_(file, line, "mstr_noalloc_leave: no active noalloc guard on this thread");
+    t->noalloc_depth--;
+    if (t->noalloc_depth == 0) {
+        t->noalloc_file = 0;
+        t->noalloc_line = 0;
+    }
+}
+
 static void *arena_alloc(tstate *t, size_t n)
 {
     size_t sz = round8(n);
@@ -396,6 +430,7 @@ static void *arena_alloc(tstate *t, size_t n)
                             "reclaimed at thread exit. Open an mstr_scope (set MSTR_NO_ROOT_WARNING to silence)\n");
     }
 #endif
+    enforce_noalloc_(t, "arena_alloc");
     enforce_budget_at_(t, t->depth, sz, t->live_bytes, 0, 0, "arena_alloc");
     c = t->cur;
 #ifdef MSTR_STATS
@@ -788,6 +823,7 @@ mstr mstr_promote_(mstr_scope_t *s, mstr v, const char *file, int line)
     n = mstr_len(v);
     p = mstr_ptr(&v);
     sz = round8(add_(n, 1u));
+    enforce_noalloc_(t, "mstr_promote");
     enforce_budget_at_(t, s->depth - 1u, sz, t->frames[s->depth].base_used, file, line, "mstr_promote");
     pool = rewind_detach(t, (chunk *)s->chunk, s->off); /* source bytes stay intact */
     s->active = 0;
@@ -3960,6 +3996,7 @@ mstr mstr_pipe_hop_(mstr_pipe_t *p, mstr r)
         return r;
     }
     sz = round8(add_(n, 1u));
+    enforce_noalloc_(t, "mstr_pipe_hop_");
     enforce_budget_at_(t, t->depth, sz, t->live_bytes, 0, 0, "mstr_pipe_hop_");
     c = t->cur;
     if (!c || c->cap - c->used < sz) { /* no room at the mark: continue in a fresh chunk */

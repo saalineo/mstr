@@ -340,6 +340,46 @@ Budgets follow **peak-live allocation semantics**:
 * **Promotion and overflow:** `mstr_promote` / `mstr_scope_return` reclaims child temporaries first and validates
   that the parent has enough remaining capacity for the promoted string. Exceeding any active budget aborts.
 
+### No-allocation guards for hot loops and callbacks
+
+Use `mstr_noalloc` (or manual `mstr_noalloc_enter()` / `mstr_noalloc_leave()`) to assert that a hot loop or
+callback performs **zero arena allocations**:
+
+```c
+#include <stdio.h>
+#include "mstr.h"
+
+static size_t count_nonempty_fields(mstr line)
+{
+    size_t n = 0;
+    mstr_noalloc {                                      // forbids arena_alloc inside the loop
+        mstr_each(tok, line, S(",")) {
+            mstr trimmed = mstr_trim(tok);              // SSO or zero-copy VIEW: 0 allocations
+            if (!mstr_is_empty(trimmed)) n++;
+        }
+    }                                                   // cleanup attribute leaves even on early return
+    return n;
+}
+
+int main(void)
+{
+    mstr line = S("alpha, , beta, gamma, longer_field_exceeding_twenty_two_bytes");
+    printf("fields=%zu\n", count_nonempty_fields(line));
+    return 0;
+}
+```
+
+Intended usage and rules:
+
+* **Hot loops:** wrap the loop body (or entire loop) with `mstr_noalloc { ... }` to verify that `mstr_each`,
+  `mstr_slice`, `mstr_trim`, comparisons, and short SSO operations never fall back to `REGION` allocation.
+* **Callbacks:** enter a guard around callbacks or comparators that must not touch the caller's arena (for
+  example, callbacks passed into iterators or `MSTR_PIPE` steps where arena rewinds are happening).
+* **Nesting and cleanup:** guards nest per thread (`mstr_noalloc_enter()` increments depth;
+  `mstr_noalloc_leave()` decrements and aborts on underflow). On GCC and Clang, `mstr_noalloc { ... }`
+  restores the guard automatically on `return`, `break`, and `goto`; on strict C / MSVC it leaves at the
+  closing brace.
+
 ### The implicit root scope
 
 If you create strings outside any scope, they go in a per-thread root scope that is only freed when the thread
