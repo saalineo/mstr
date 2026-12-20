@@ -4395,6 +4395,229 @@ static mstr pipe_exec_pull_slice_(mstr base_val, const mstr_xf_op *ops, unsigned
     return out;
 }
 
+enum { PIPE_REPL_RING_CAP_ = 64u };
+
+typedef struct pipe_repl_stage {
+    const char *fp, *tp;
+    size_t fl, tl;
+    unsigned char f1, t1;
+    int all;
+    int done;
+    int changed;
+    unsigned head, len;
+    unsigned char ring[PIPE_REPL_RING_CAP_];
+} pipe_repl_stage;
+
+typedef struct pipe_repl_ctx {
+    pipe_repl_stage *stages;
+    unsigned nstages;
+    int emit;
+    size_t out_len;
+    char *out_buf;
+    size_t out_pos;
+} pipe_repl_ctx;
+
+static int pipe_op_is_repl_chainable_(const mstr_xf_op *op)
+{
+    if (op->kind == MSTR_XF_REPL1_) return 1;
+    if (op->kind == MSTR_XF_REPL_) return mstr_len(op->s0) <= PIPE_REPL_RING_CAP_;
+    return 0;
+}
+
+static inline void pipe_repl_ring_append_(pipe_repl_stage *s, const char *p, size_t take)
+{
+    unsigned tail = (s->head + s->len) & (PIPE_REPL_RING_CAP_ - 1u);
+    unsigned first = PIPE_REPL_RING_CAP_ - tail;
+    if (take <= first) {
+        memcpy(&s->ring[tail], p, take);
+    } else {
+        memcpy(&s->ring[tail], p, first);
+        memcpy(&s->ring[0], p + first, take - first);
+    }
+    s->len += (unsigned)take;
+}
+
+static inline int pipe_repl_ring_eq_(const pipe_repl_stage *s)
+{
+    unsigned first = PIPE_REPL_RING_CAP_ - s->head;
+    if (s->fl <= first) {
+        return memcmp(&s->ring[s->head], s->fp, s->fl) == 0;
+    }
+    return memcmp(&s->ring[s->head], s->fp, first) == 0 &&
+           memcmp(&s->ring[0], s->fp + first, s->fl - first) == 0;
+}
+
+static void pipe_repl_emit_sink_(pipe_repl_ctx *ctx, const char *p, size_t n)
+{
+    if (n == 0u) return;
+    if (!ctx->emit) {
+        ctx->out_len = add_(ctx->out_len, n);
+    } else {
+        memcpy(ctx->out_buf + ctx->out_pos, p, n);
+        ctx->out_pos += n;
+    }
+}
+
+static void pipe_repl_push_stage_(pipe_repl_ctx *ctx, unsigned idx, const char *p, size_t n)
+{
+    pipe_repl_stage *s;
+    if (n == 0u) return;
+    if (idx == ctx->nstages) {
+        pipe_repl_emit_sink_(ctx, p, n);
+        return;
+    }
+    s = &ctx->stages[idx];
+    if (s->done) {
+        pipe_repl_push_stage_(ctx, idx + 1u, p, n);
+        return;
+    }
+
+    while (s->len > 0u && n > 0u) {
+        size_t want = s->fl - (size_t)s->len;
+        size_t take = (n < want) ? n : want;
+        pipe_repl_ring_append_(s, p, take);
+        p += take;
+        n -= take;
+        if ((size_t)s->len < s->fl) return;
+        if (pipe_repl_ring_eq_(s)) {
+            s->head = 0u;
+            s->len = 0u;
+            s->changed = 1;
+            pipe_repl_push_stage_(ctx, idx + 1u, s->tp, s->tl);
+            if (!s->all) {
+                s->done = 1;
+                pipe_repl_push_stage_(ctx, idx + 1u, p, n);
+                return;
+            }
+        } else {
+            unsigned char ch = s->ring[s->head];
+            s->head = (s->head + 1u) & (PIPE_REPL_RING_CAP_ - 1u);
+            s->len--;
+            if (s->len == 0u) s->head = 0u;
+            pipe_repl_push_stage_(ctx, idx + 1u, (const char *)&ch, 1u);
+        }
+    }
+
+    while (n >= s->fl) {
+        size_t hit = (s->fl == 1u) ? simd_find_byte_(p, n, s->f1) : raw_find(p, n, s->fp, s->fl);
+        if (hit == MSTR_NPOS) {
+            size_t safe = n - (s->fl - 1u);
+            if (safe > 0u) {
+                pipe_repl_push_stage_(ctx, idx + 1u, p, safe);
+                p += safe;
+                n -= safe;
+            }
+            break;
+        }
+        if (hit > 0u) pipe_repl_push_stage_(ctx, idx + 1u, p, hit);
+        s->changed = 1;
+        pipe_repl_push_stage_(ctx, idx + 1u, s->tp, s->tl);
+        p += hit + s->fl;
+        n -= hit + s->fl;
+        if (!s->all) {
+            s->done = 1;
+            pipe_repl_push_stage_(ctx, idx + 1u, p, n);
+            return;
+        }
+    }
+
+    if (n > 0u) {
+        memcpy(s->ring, p, n);
+        s->head = 0u;
+        s->len = (unsigned)n;
+    }
+}
+
+static void pipe_repl_run_pass_(pipe_repl_ctx *ctx, const char *sp, size_t sl)
+{
+    unsigned i;
+    pipe_repl_push_stage_(ctx, 0u, sp, sl);
+    for (i = 0u; i < ctx->nstages; i++) {
+        pipe_repl_stage *s = &ctx->stages[i];
+        if (s->len > 0u) {
+            unsigned first = PIPE_REPL_RING_CAP_ - s->head;
+            if (first >= s->len) {
+                pipe_repl_push_stage_(ctx, i + 1u, (const char *)&s->ring[s->head], s->len);
+            } else {
+                pipe_repl_push_stage_(ctx, i + 1u, (const char *)&s->ring[s->head], first);
+                pipe_repl_push_stage_(ctx, i + 1u, (const char *)&s->ring[0], s->len - first);
+            }
+            s->head = 0u;
+            s->len = 0u;
+        }
+    }
+}
+
+static mstr pipe_exec_fused_repl_run_(mstr cur, const mstr_xf_op *ops, unsigned count)
+{
+    pipe_repl_stage stages[MSTR_PIPE_MAX_];
+    pipe_repl_ctx ctx;
+    const char *sp = mstr_ptr(&cur);
+    size_t sl = mstr_len(cur);
+    unsigned i;
+    int any_changed = 0;
+    mstr out;
+    char *d;
+
+    for (i = 0u; i < count; i++) {
+        const mstr_xf_op *op = &ops[i];
+        pipe_repl_stage *s = &stages[i];
+        s->head = 0u;
+        s->len = 0u;
+        s->changed = 0;
+        if (op->kind == MSTR_XF_REPL1_) {
+            s->f1 = (unsigned char)op->a;
+            s->t1 = (unsigned char)op->b;
+            s->fp = (const char *)&s->f1;
+            s->tp = (const char *)&s->t1;
+            s->fl = 1u;
+            s->tl = 1u;
+            s->all = 1;
+            s->done = (s->f1 == s->t1);
+        } else {
+            s->fp = mstr_ptr(&op->s0);
+            s->tp = mstr_ptr(&op->s1);
+            s->fl = mstr_len(op->s0);
+            s->tl = mstr_len(op->s1);
+            s->f1 = s->fl ? (unsigned char)s->fp[0] : 0u;
+            s->t1 = s->tl ? (unsigned char)s->tp[0] : 0u;
+            s->all = op->a;
+            s->done = (s->fl == 0u || (s->fl == s->tl && memcmp(s->fp, s->tp, s->fl) == 0));
+        }
+    }
+
+    /* Pass 1: zero-write sizing pass with overflow-checked length accumulation */
+    ctx.stages = stages;
+    ctx.nstages = count;
+    ctx.emit = 0;
+    ctx.out_len = 0u;
+    ctx.out_buf = 0;
+    ctx.out_pos = 0u;
+    pipe_repl_run_pass_(&ctx, sp, sl);
+
+    for (i = 0u; i < count; i++) {
+        if (stages[i].changed) { any_changed = 1; break; }
+    }
+    if (!any_changed) return cur;
+    if (ctx.out_len == 0u) return mstr_empty();
+
+    /* Allocate final output buffer once */
+    d = new_(ctx.out_len, &out);
+
+    /* Pass 2: fused emission into the single output buffer */
+    for (i = 0u; i < count; i++) {
+        pipe_repl_stage *s = &stages[i];
+        s->head = 0u;
+        s->len = 0u;
+        s->done = (s->fl == 0u || (s->fl == s->tl && memcmp(s->fp, s->tp, s->fl) == 0));
+    }
+    ctx.emit = 1;
+    ctx.out_buf = d;
+    ctx.out_pos = 0u;
+    pipe_repl_run_pass_(&ctx, sp, sl);
+    return out;
+}
+
 mstr mstr_pipe_flush_(mstr_pipe_t *p)
 {
     tstate *t = ts_get();
@@ -4466,6 +4689,25 @@ mstr mstr_pipe_flush_(mstr_pipe_t *p)
             cur = mstr_trim_case_replace_all(cur, (mstr_ascii_case)op->a,
                                              p->ops[idx + 1u].s0, p->ops[idx + 1u].s1);
             idx += 2u;
+        } else if (pipe_op_is_repl_chainable_(op)) {
+            unsigned end = idx + 1u;
+            int has_multi = (op->kind == MSTR_XF_REPL_);
+            while (end < nops && pipe_op_is_repl_chainable_(&p->ops[end])) {
+                if (p->ops[end].kind == MSTR_XF_REPL_) has_multi = 1;
+                end++;
+            }
+            if (has_multi && end - idx >= 2u) {
+                cur = pipe_exec_fused_repl_run_(cur, &p->ops[idx], end - idx);
+                idx = end;
+            } else if (pipe_op_is_fusible_(op->kind)) {
+                end = idx + 1u;
+                while (end < nops && pipe_op_is_fusible_(p->ops[end].kind)) end++;
+                cur = pipe_exec_fused_run_(cur, &p->ops[idx], end - idx);
+                idx = end;
+            } else {
+                cur = op->a ? mstr_replace_all(cur, op->s0, op->s1) : mstr_replace(cur, op->s0, op->s1);
+                idx++;
+            }
         } else if (pipe_op_is_fusible_(op->kind)) {
             unsigned end = idx + 1u;
             while (end < nops && pipe_op_is_fusible_(p->ops[end].kind)) end++;

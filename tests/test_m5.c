@@ -772,6 +772,149 @@ static void test_pipe_lut_fusion(void)
 #endif
 }
 
+static void test_pipe_chained_replace(void)
+{
+    /* 1. Overlapping patterns, contraction, and cross-stage synthesis */
+    mstr_scope {
+        mstr_pipe_t p = mstr_pipe_begin_(S("aaababa"));
+        (void)mstr_pipe_push_repl_(&p, S("aa"), S("b"), 1);
+        (void)mstr_pipe_push_repl_(&p, S("ba"), S("Z"), 1);
+        mstr res = mstr_pipe_end_(&p);
+        mstr exp = mstr_replace_all(mstr_replace_all(S("aaababa"), S("aa"), S("b")), S("ba"), S("Z"));
+        CHECK(mstr_eq(res, exp));
+        CHECK(mstr_eq(res, S("ZZZ")));
+    }
+
+    mstr_scope {
+        /* Contraction (deletion) exposing new match across deleted gap */
+        mstr_pipe_t p = mstr_pipe_begin_(S("xxaxxbxx_xxaxxbxx_xxaxxbxx"));
+        (void)mstr_pipe_push_repl_(&p, S("xx"), S(""), 1);
+        (void)mstr_pipe_push_repl_(&p, S("ab"), S("OK"), 1);
+        mstr res = mstr_pipe_end_(&p);
+        mstr exp = mstr_replace_all(mstr_replace_all(S("xxaxxbxx_xxaxxbxx_xxaxxbxx"), S("xx"), S("")), S("ab"), S("OK"));
+        CHECK(mstr_eq(res, exp));
+        CHECK(mstr_eq(res, S("OK_OK_OK")));
+    }
+
+    mstr_scope {
+        /* Contraction to empty and SSO: zero arena allocations */
+        mstr in = mstr_repeat(S("abc"), 20); /* 60B region */
+        size_t before = mstr_debug_arena_used_();
+        mstr_pipe_t p = mstr_pipe_begin_(in);
+        (void)mstr_pipe_push_repl_(&p, S("ab"), S(""), 1);
+        (void)mstr_pipe_push_repl_(&p, S("cc"), S(""), 1);
+        mstr res = mstr_pipe_end_(&p);
+        CHECK(mstr_len(res) == 0u && mstr_state(&res) == MSTR_SSO);
+        CHECK(mstr_debug_arena_used_() == before);
+    }
+
+    mstr_scope {
+        /* No-op chain returns exact input pointer with zero allocation */
+        mstr in = mstr_repeat(S("hello world "), 5);
+        size_t before = mstr_debug_arena_used_();
+        mstr_pipe_t p = mstr_pipe_begin_(in);
+        (void)mstr_pipe_push_repl_(&p, S("xyz"), S("123"), 1);
+        (void)mstr_pipe_push_repl_(&p, S("123"), S("456"), 1);
+        (void)mstr_pipe_push_repl_(&p, S(""), S("zzz"), 1);
+        mstr res = mstr_pipe_end_(&p);
+        CHECK(mstr_ptr(&res) == mstr_ptr(&in));
+        CHECK(mstr_debug_arena_used_() == before);
+    }
+
+    mstr_scope {
+        /* Single allocation for 5-stage expansion + contraction + REPL1 + first-match */
+        mstr in = mstr_repeat(S("ab_cd_ef "), 10);
+        size_t before = mstr_debug_arena_used_();
+        mstr_pipe_t p = mstr_pipe_begin_(in);
+        (void)mstr_pipe_push_repl_(&p, S("ab"), S("AABB"), 1);
+        (void)mstr_pipe_push_repl_(&p, S("B_c"), S("X"), 1);
+        (void)mstr_pipe_push_repl_(&p, S(" "), S("_"), 1); /* REPL1 */
+        (void)mstr_pipe_push_repl_(&p, S("ef"), S("EFGH"), 0); /* first match only */
+        (void)mstr_pipe_push_repl_(&p, S("AABB"), S("z"), 1);
+        mstr res = mstr_pipe_end_(&p);
+        size_t piped_used = mstr_debug_arena_used_() - before;
+        mstr exp = mstr_replace_all(
+            mstr_replace(
+                mstr_replace_all(
+                    mstr_replace_all(
+                        mstr_replace_all(in, S("ab"), S("AABB")),
+                        S("B_c"), S("X")),
+                    S(" "), S("_")),
+                S("ef"), S("EFGH")),
+            S("AABB"), S("z"));
+        CHECK(mstr_eq(res, exp));
+        CHECK(piped_used == ((mstr_len(res) + 1u + 7u) & ~(size_t)7u));
+    }
+
+    mstr_scope {
+        /* Ring wrap-around with 63-byte, 64-byte, and >64-byte fallback patterns */
+        mstr pat63 = mstr_repeat(S("a"), 63);
+        mstr pat64 = mstr_repeat(S("b"), 64);
+        mstr pat65 = mstr_repeat(S("c"), 65);
+        mstr in = mstr_cat(mstr_cat(mstr_repeat(S("x"), 50), pat63),
+                           mstr_cat(pat64, mstr_cat(pat65, S("tail"))));
+        mstr_pipe_t p = mstr_pipe_begin_(in);
+        (void)mstr_pipe_push_repl_(&p, pat63, S("[63]"), 1);
+        (void)mstr_pipe_push_repl_(&p, pat64, S("[64]"), 1);
+        (void)mstr_pipe_push_repl_(&p, pat65, S("[65]"), 1);
+        (void)mstr_pipe_push_repl_(&p, S("[63][64][65]"), S("ALL_OK"), 1);
+        mstr res = mstr_pipe_end_(&p);
+        mstr exp = mstr_replace_all(
+            mstr_replace_all(
+                mstr_replace_all(
+                    mstr_replace_all(in, pat63, S("[63]")),
+                    pat64, S("[64]")),
+                pat65, S("[65]")),
+            S("[63][64][65]"), S("ALL_OK"));
+        CHECK(mstr_eq(res, exp));
+    }
+
+    /* 2. Differential test: 4000 random multi-stage replacement chains vs sequential calls */
+    {
+        static char sbuf[512];
+        static char fbuf[8][68];
+        static char tbuf[8][24];
+        static const char alpha[] = {'a', 'b', 'c', '\0', 'x'};
+        int it;
+        for (it = 0; it < 4000; it++) mstr_scope {
+            size_t n = (it % 8 == 0) ? (size_t)(rnd() % sizeof sbuf) : (size_t)(rnd() % 96u);
+            unsigned nstages = 2u + (unsigned)(rnd() % 7u);
+            mstr froms[8], tos[8];
+            int alls[8];
+            size_t i;
+            unsigned k;
+            mstr in, seq, fused;
+            mstr_pipe_t p;
+
+            for (i = 0; i < n; i++) sbuf[i] = alpha[rnd() % sizeof alpha];
+            in = mstr_from_n(sbuf, n);
+            seq = in;
+
+            for (k = 0; k < nstages; k++) {
+                size_t fl = (rnd() % 20 == 0) ? (size_t)(62u + (rnd() % 5u)) : (size_t)(rnd() % 8u);
+                size_t tl = (size_t)(rnd() % 12u);
+                for (i = 0; i < fl; i++) fbuf[k][i] = alpha[rnd() % sizeof alpha];
+                for (i = 0; i < tl; i++) tbuf[k][i] = alpha[rnd() % sizeof alpha];
+                froms[k] = mstr_from_n(fbuf[k], fl);
+                tos[k] = mstr_from_n(tbuf[k], tl);
+                alls[k] = (int)(rnd() % 3u != 0u);
+                seq = alls[k] ? mstr_replace_all(seq, froms[k], tos[k])
+                              : mstr_replace(seq, froms[k], tos[k]);
+            }
+
+            p = mstr_pipe_begin_(in);
+            for (k = 0; k < nstages; k++) {
+                (void)mstr_pipe_push_repl_(&p, froms[k], tos[k], alls[k]);
+            }
+            fused = mstr_pipe_end_(&p);
+            CHECK(mstr_eq(fused, seq));
+            CHECK(mstr_len(fused) == mstr_len(seq));
+            if (mstr_len(fused) <= MSTR_SSO_MAX) CHECK(mstr_state(&fused) == MSTR_SSO);
+            if (mstr_state(&fused) == MSTR_REGION) CHECK(is_nul_term(fused));
+        }
+    }
+}
+
 int main(void)
 {
 #ifdef _WIN32
@@ -796,6 +939,7 @@ int main(void)
     test_pipe_descriptors_and_ordering();
     test_pipe_push_pull();
     test_pipe_lut_fusion();
+    test_pipe_chained_replace();
     printf("%d checks, %d failed\n", g_run, g_fail);
     return g_fail != 0;
 }
