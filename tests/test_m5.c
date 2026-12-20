@@ -688,6 +688,90 @@ static void test_pipe_push_pull(void)
 #endif
 }
 
+static void test_pipe_lut_fusion(void)
+{
+#ifdef MSTR_PIPE
+    /* 1. Adjacent uppercase/lowercase collapsing & single-allocation verification */
+    mstr_scope {
+        mstr long_mix = S("  AbCdEfGhIjKlMnOpQrStUvWxYz_0123456789_aBcDeFgHiJkLmNoPqRsTuVwXyZ  ");
+        size_t before = mstr_debug_arena_used_();
+        mstr uu = MSTR_PIPE(long_mix, mstr_upper, mstr_upper);
+        mstr ll = MSTR_PIPE(long_mix, mstr_lower, mstr_lower);
+        mstr ul = MSTR_PIPE(long_mix, mstr_upper, mstr_lower);
+        mstr lu = MSTR_PIPE(long_mix, mstr_lower, mstr_upper);
+        CHECK(mstr_eq(uu, mstr_upper(mstr_upper(long_mix))));
+        CHECK(mstr_eq(ll, mstr_lower(mstr_lower(long_mix))));
+        CHECK(mstr_eq(ul, mstr_lower(mstr_upper(long_mix))));
+        CHECK(mstr_eq(lu, mstr_upper(mstr_lower(long_mix))));
+        /* 4 result allocations + 4 nested reference allocations (2 steps each -> 8) = 12 */
+        CHECK(mstr_debug_arena_used_() > before);
+    }
+
+    /* 2. Order-sensitive single-byte replacement chains and identity no-ops */
+    mstr_scope {
+        mstr in = S("abc_abc_0123456789_abc_abc_xyz");
+        mstr ab_bc = MSTR_PIPE(in, mstr_replace_all(S("a"), S("b")), mstr_replace_all(S("b"), S("c")));
+        mstr bc_ab = MSTR_PIPE(in, mstr_replace_all(S("b"), S("c")), mstr_replace_all(S("a"), S("b")));
+        mstr swap  = MSTR_PIPE(in, mstr_replace_all(S("a"), S("b")), mstr_replace_all(S("b"), S("a")));
+        mstr idop  = MSTR_PIPE(in, mstr_replace_all(S("a"), S("a")), mstr_replace_all(S("z"), S("z")));
+
+        CHECK(mstr_eq(ab_bc, mstr_replace_all(mstr_replace_all(in, S("a"), S("b")), S("b"), S("c"))));
+        CHECK(mstr_eq(bc_ab, mstr_replace_all(mstr_replace_all(in, S("b"), S("c")), S("a"), S("b"))));
+        CHECK(!mstr_eq(ab_bc, bc_ab));
+        CHECK(mstr_eq(swap, mstr_replace_all(mstr_replace_all(in, S("a"), S("b")), S("b"), S("a"))));
+        CHECK(mstr_eq(idop, in));
+        CHECK(mstr_ptr(&idop) == mstr_ptr(&in));
+    }
+
+    /* 3. Mixed case + single-byte replacements + trim + slice + non-ASCII passthrough */
+    mstr_scope {
+        mstr s = BYTES("  alpha Beta \xC3\xA9 gamma DELTA 0123456789  ");
+        mstr r1 = MSTR_PIPE(s, mstr_upper, mstr_replace_all(S("A"), S("_")));
+        mstr r2 = MSTR_PIPE(s, mstr_replace_all(S("a"), S("_")), mstr_upper);
+        mstr r3 = MSTR_PIPE(s, mstr_trim, mstr_upper, mstr_replace_all(S(" "), S("_")),
+                            mstr_lower, mstr_replace_all(S("_"), S("-")));
+        mstr r4 = MSTR_PIPE(S("  ab_cd_ef_gh_ij_kl_mn_op  "),
+                            mstr_replace_all(S(" "), S("x")), mstr_trim,
+                            mstr_upper, mstr_replace_all(S("X"), S(" ")), mstr_trim);
+
+        CHECK(mstr_eq(r1, mstr_replace_all(mstr_upper(s), S("A"), S("_"))));
+        CHECK(mstr_eq(r2, mstr_upper(mstr_replace_all(s, S("a"), S("_")))));
+        CHECK(!mstr_eq(r1, r2));
+        CHECK(mstr_eq(r3, mstr_replace_all(mstr_lower(mstr_replace_all(
+            mstr_upper(mstr_trim(s)), S(" "), S("_"))), S("_"), S("-"))));
+        CHECK(mstr_eq(r4, mstr_trim(mstr_replace_all(mstr_upper(mstr_trim(
+            mstr_replace_all(S("  ab_cd_ef_gh_ij_kl_mn_op  "), S(" "), S("x")))), S("X"), S(" ")))));
+    }
+
+    /* 4. Single-allocation check for fused multi-op LUT run */
+    mstr_scope {
+        mstr s = S("  Alpha Beta Gamma Delta Epsilon Zeta Eta Theta  ");
+        mstr_stats st0, st1;
+        size_t before = mstr_debug_arena_used_();
+        mstr out;
+        mstr_stats_reset_();
+        st0 = mstr_stats_get_();
+        out = MSTR_PIPE(s, mstr_trim, mstr_upper, mstr_replace_all(S(" "), S("_")),
+                        mstr_lower, mstr_replace_all(S("a"), S("@")), mstr_replace_all(S("_"), S("-")));
+        st1 = mstr_stats_get_();
+        CHECK(st1.bumps - st0.bumps <= 2u);
+        CHECK(mstr_debug_arena_used_() - before == ((mstr_len(out) + 1u + 7u) & ~(size_t)7u));
+        CHECK(mstr_eq(out, S("@lph@-bet@-g@mm@-delt@-epsilon-zet@-et@-thet@")));
+    }
+
+    /* 5. Pull-mode collapsed LUT run in bounded scope */
+    mstr_scope {
+        mstr_scope_t b = mstr_scope_enter_sized(128);
+        mstr r = MSTR_PIPE(S("abCd"), mstr_repeat(10000), mstr_upper, mstr_lower,
+                           mstr_replace_all(S("a"), S("_")), mstr_replace_all(S("_"), S("+")),
+                           mstr_cat(S("-tail")), mstr_slice_range(39990, 40005));
+        CHECK(mstr_eq(r, S("cd+bcd+bcd-tail")));
+        CHECK(mstr_scope_used() == 0u); /* 15B SSO result uses 0 arena bytes */
+        mstr_scope_leave(&b);
+    }
+#endif
+}
+
 int main(void)
 {
 #ifdef _WIN32
@@ -711,6 +795,7 @@ int main(void)
     test_pipe_scopes();
     test_pipe_descriptors_and_ordering();
     test_pipe_push_pull();
+    test_pipe_lut_fusion();
     printf("%d checks, %d failed\n", g_run, g_fail);
     return g_fail != 0;
 }

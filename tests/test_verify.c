@@ -588,6 +588,50 @@ static void verify_fused_vs_nested(void)
     }
 }
 
+#ifdef MSTR_PIPE
+static void verify_pipe_lut_vs_nested(void)
+{
+    static const size_t lens[] = {0, 1, 7, 15, 23, 24, 31, 32, 64, 95};
+    size_t li;
+    for (li = 0; li < sizeof(lens) / sizeof(lens[0]); li++) {
+        size_t len = lens[li], i;
+        char buf[128];
+        for (i = 0; i < len; i++) {
+            unsigned r = (unsigned)((i * 37u + li * 13u) & 0xFFu);
+            if (i < 2u || i + 2u >= len) buf[i] = (i & 1u) ? ' ' : 'a';
+            else if ((r % 11u) == 0u) buf[i] = ' ';
+            else if ((r % 7u) == 0u) buf[i] = (char)(0x80u + (r & 0x3Fu));
+            else if ((r & 1u) == 0u) buf[i] = (char)('a' + (r % 26u));
+            else buf[i] = (char)('A' + (r % 26u));
+        }
+        mstr_scope {
+            mstr s = mstr_from_n(buf, len);
+            mstr p1 = MSTR_PIPE(s, mstr_upper, mstr_upper, mstr_replace_all(S("A"), S("@")),
+                                mstr_replace_all(S("@"), S("_")));
+            mstr n1 = mstr_replace_all(mstr_replace_all(mstr_upper(mstr_upper(s)), S("A"), S("@")),
+                                       S("@"), S("_"));
+            CHECK(mstr_eq(p1, n1));
+
+            mstr p2 = MSTR_PIPE(s, mstr_trim, mstr_upper, mstr_lower,
+                                mstr_replace_all(S(" "), S("_")), mstr_replace_all(S("b"), S("z")));
+            mstr n2 = mstr_replace_all(mstr_replace_all(mstr_lower(mstr_upper(mstr_trim(s))),
+                                                        S(" "), S("_")), S("b"), S("z"));
+            CHECK(mstr_eq(p2, n2));
+
+            if (len >= 6u) {
+                mstr p3 = MSTR_PIPE(s, mstr_repeat(3), mstr_upper, mstr_lower,
+                                    mstr_replace_all(S("a"), S("!")),
+                                    mstr_slice_range(2u, len + 2u));
+                mstr n3 = mstr_slice(mstr_replace_all(mstr_lower(mstr_upper(mstr_repeat(s, 3))),
+                                                      S("a"), S("!")),
+                                     2u, len + 2u);
+                CHECK(mstr_eq(p3, n3));
+            }
+        }
+    }
+}
+#endif
+
 int main(void)
 {
     verify_u8_valid_up_to_64();
@@ -596,6 +640,9 @@ int main(void)
     verify_raw_find_vs_scalar();
     verify_sso_boundaries();
     verify_fused_vs_nested();
+#ifdef MSTR_PIPE
+    verify_pipe_lut_vs_nested();
+#endif
     printf("verify simd_enabled=%d: %d checks, %d failed\n", mstr_test_simd_enabled_(), g_run, g_fail);
     return g_fail != 0;
 }

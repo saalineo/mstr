@@ -4007,8 +4007,43 @@ static int pipe_op_is_pull_compat_(mstr_xf_kind k)
            k == MSTR_XF_CAT_ || k == MSTR_XF_REPEAT_;
 }
 
+static void pipe_copy_mapped_(char *d, const char *s, size_t n, int has_map, const unsigned char *map)
+{
+    size_t i = 0u;
+    if (!n) return;
+    if (!has_map) {
+        memcpy(d, s, n);
+        return;
+    }
+    for (; i + 4u <= n; i += 4u) {
+        d[i] = (char)map[(unsigned char)s[i]];
+        d[i + 1u] = (char)map[(unsigned char)s[i + 1u]];
+        d[i + 2u] = (char)map[(unsigned char)s[i + 2u]];
+        d[i + 3u] = (char)map[(unsigned char)s[i + 3u]];
+    }
+    for (; i < n; i++) d[i] = (char)map[(unsigned char)s[i]];
+}
+
+static void pipe_lut_apply_case_(unsigned char *map, mstr_ascii_case mode)
+{
+    unsigned c;
+    unsigned char lo_ch = (mode == MSTR_ASCII_UPPER) ? (unsigned char)'a' : (unsigned char)'A';
+    for (c = 0u; c < 256u; c++) {
+        if ((unsigned)(map[c] - lo_ch) < 26u) map[c] ^= 0x20u;
+    }
+}
+
 static mstr pipe_exec_fused_run_(mstr cur, const mstr_xf_op *ops, unsigned count)
 {
+    enum {
+        PIPE_MAP_NONE_ = 0,
+        PIPE_MAP_CASE_,
+        PIPE_MAP_REPL1_,
+        PIPE_MAP_CASE_REPL1_,
+        PIPE_MAP_LUT_
+    } map_shape = PIPE_MAP_NONE_;
+    mstr_ascii_case simple_case = MSTR_ASCII_KEEP;
+    unsigned char simple_f = 0, simple_t = 0;
     unsigned char map[256];
     int has_map = 0;
     const char *base = mstr_ptr(&cur);
@@ -4037,18 +4072,35 @@ static mstr pipe_exec_fused_run_(mstr cur, const mstr_xf_op *ops, unsigned count
             hi = lo + op->u1;
             lo += op->u0;
         } else if (op->kind == MSTR_XF_CASE_) {
-            unsigned char lo_ch = (op->a == (int)MSTR_ASCII_UPPER) ? (unsigned char)'a' : (unsigned char)'A';
-            for (c = 0; c < 256u; c++) {
-                if ((unsigned)(map[c] - lo_ch) < 26u) map[c] ^= 0x20u;
-            }
+            /* Adjacent ASCII case ops collapse to the last one in the run. */
+            if (k + 1u < count && ops[k + 1u].kind == MSTR_XF_CASE_) continue;
+            pipe_lut_apply_case_(map, (mstr_ascii_case)op->a);
             has_map = 1;
+            if (map_shape == PIPE_MAP_NONE_ || map_shape == PIPE_MAP_CASE_) {
+                map_shape = PIPE_MAP_CASE_;
+                simple_case = (mstr_ascii_case)op->a;
+            } else {
+                map_shape = PIPE_MAP_LUT_;
+            }
         } else if (op->kind == MSTR_XF_REPL1_) {
             unsigned char f1 = (unsigned char)op->a;
             unsigned char t1 = (unsigned char)op->b;
+            if (f1 == t1) continue;
             for (c = 0; c < 256u; c++) {
                 if (map[c] == f1) map[c] = t1;
             }
             has_map = 1;
+            if (map_shape == PIPE_MAP_NONE_) {
+                map_shape = PIPE_MAP_REPL1_;
+                simple_f = f1;
+                simple_t = t1;
+            } else if (map_shape == PIPE_MAP_CASE_) {
+                map_shape = PIPE_MAP_CASE_REPL1_;
+                simple_f = f1;
+                simple_t = t1;
+            } else {
+                map_shape = PIPE_MAP_LUT_;
+            }
         }
     }
 
@@ -4065,12 +4117,50 @@ static mstr pipe_exec_fused_run_(mstr cur, const mstr_xf_op *ops, unsigned count
         return out;
     }
 
-    first = out_len;
-    if (has_map) {
-        for (j = 0; j < out_len; j++) {
-            unsigned char ch = (unsigned char)base[lo + j];
-            if (map[ch] != ch) { first = j; break; }
+    if (!has_map) return mstr_sub_(&cur, lo, out_len);
+
+    if (map_shape == PIPE_MAP_CASE_) {
+        unsigned char lo_ch = (simple_case == MSTR_ASCII_UPPER) ? (unsigned char)'a' : (unsigned char)'A';
+        first = casemap_find_(base + lo, out_len, lo_ch);
+        if (first == out_len) return mstr_sub_(&cur, lo, out_len);
+        {
+            mstr out;
+            char *d = new_(out_len, &out);
+            if (first) memcpy(d, base + lo, first);
+            casemap_apply_(base + lo + first, d + first, out_len - first, lo_ch);
+            return out;
         }
+    }
+
+    if (map_shape == PIPE_MAP_REPL1_) {
+        first = trim_case_replace_1b_find_(base + lo, out_len, MSTR_ASCII_KEEP, simple_f, simple_t);
+        if (first == out_len) return mstr_sub_(&cur, lo, out_len);
+        {
+            mstr out;
+            char *d = new_(out_len, &out);
+            if (first) memcpy(d, base + lo, first);
+            simd_replace_byte_(base + lo + first, d + first, out_len - first, simple_f, simple_t);
+            return out;
+        }
+    }
+
+    if (map_shape == PIPE_MAP_CASE_REPL1_) {
+        first = trim_case_replace_1b_find_(base + lo, out_len, simple_case, simple_f, simple_t);
+        if (first == out_len) return mstr_sub_(&cur, lo, out_len);
+        {
+            mstr out;
+            char *d = new_(out_len, &out);
+            if (first) memcpy(d, base + lo, first);
+            trim_case_replace_1b_apply_(base + lo + first, d + first, out_len - first,
+                                        simple_case, simple_f, simple_t);
+            return out;
+        }
+    }
+
+    first = out_len;
+    for (j = 0; j < out_len; j++) {
+        unsigned char ch = (unsigned char)base[lo + j];
+        if (map[ch] != ch) { first = j; break; }
     }
     if (first == out_len) return mstr_sub_(&cur, lo, out_len);
 
@@ -4078,7 +4168,7 @@ static mstr pipe_exec_fused_run_(mstr cur, const mstr_xf_op *ops, unsigned count
         mstr out;
         char *d = new_(out_len, &out);
         if (first) memcpy(d, base + lo, first);
-        for (j = first; j < out_len; j++) d[j] = (char)map[(unsigned char)base[lo + j]];
+        pipe_copy_mapped_(d + first, base + lo + first, out_len - first, 1, map);
         return out;
     }
 }
@@ -4173,17 +4263,6 @@ mstr mstr_pipe_push_repeat_(mstr_pipe_t *p, size_t count)
     return mstr_empty();
 }
 
-static void pipe_copy_mapped_(char *d, const char *s, size_t n, int has_map, const unsigned char *map)
-{
-    size_t i;
-    if (!n) return;
-    if (!has_map) {
-        memcpy(d, s, n);
-    } else {
-        for (i = 0u; i < n; i++) d[i] = (char)map[(unsigned char)s[i]];
-    }
-}
-
 static void pipe_eval_into_buf_(mstr base_val, const mstr_xf_op *ops, const size_t *lens,
                                 unsigned k, size_t req_b, size_t req_e,
                                 char *d, int has_map, const unsigned char *map)
@@ -4203,22 +4282,39 @@ static void pipe_eval_into_buf_(mstr base_val, const mstr_xf_op *ops, const size
     }
     if (op->kind == MSTR_XF_CASE_ || op->kind == MSTR_XF_REPL1_) {
         unsigned char map2[256];
-        unsigned c;
-        for (c = 0u; c < 256u; c++) map2[c] = has_map ? map[c] : (unsigned char)c;
-        /* Compose downstream `map` after this operation: map2[c] = map[op(c)]. */
-        if (op->kind == MSTR_XF_CASE_) {
-            unsigned char lo_ch = (op->a == (int)MSTR_ASCII_UPPER) ? (unsigned char)'a' : (unsigned char)'A';
-            for (c = 0u; c < 26u; c++) {
-                unsigned char src = (unsigned char)(lo_ch + c);
-                unsigned char mapped = (unsigned char)(src ^ 0x20u);
-                map2[src] = has_map ? map[mapped] : mapped;
-            }
-        } else {
-            unsigned char f1 = (unsigned char)op->a;
-            unsigned char t1 = (unsigned char)op->b;
-            map2[f1] = has_map ? map[t1] : t1;
+        unsigned c, j;
+        unsigned run_start = k - 1u;
+        int changed = 0;
+        while (run_start > 0u &&
+               (ops[run_start - 1u].kind == MSTR_XF_CASE_ || ops[run_start - 1u].kind == MSTR_XF_REPL1_)) {
+            run_start--;
         }
-        pipe_eval_into_buf_(base_val, ops, lens, k - 1u, req_b, req_e, d, 1, map2);
+        for (c = 0u; c < 256u; c++) map2[c] = (unsigned char)c;
+        /* Forward-compose ops[run_start .. k - 1] into map2, collapsing adjacent case ops. */
+        for (j = run_start; j < k; j++) {
+            const mstr_xf_op *mop = &ops[j];
+            if (mop->kind == MSTR_XF_CASE_) {
+                if (j + 1u < k && ops[j + 1u].kind == MSTR_XF_CASE_) continue;
+                pipe_lut_apply_case_(map2, (mstr_ascii_case)mop->a);
+                changed = 1;
+            } else {
+                unsigned char f1 = (unsigned char)mop->a;
+                unsigned char t1 = (unsigned char)mop->b;
+                if (f1 == t1) continue;
+                for (c = 0u; c < 256u; c++) {
+                    if (map2[c] == f1) map2[c] = t1;
+                }
+                changed = 1;
+            }
+        }
+        if (!changed) {
+            pipe_eval_into_buf_(base_val, ops, lens, run_start, req_b, req_e, d, has_map, map);
+            return;
+        }
+        if (has_map) {
+            for (c = 0u; c < 256u; c++) map2[c] = map[map2[c]];
+        }
+        pipe_eval_into_buf_(base_val, ops, lens, run_start, req_b, req_e, d, 1, map2);
         return;
     }
     if (op->kind == MSTR_XF_CAT_) {

@@ -1394,6 +1394,33 @@ static size_t w14_pipe_long(void)
 }
 typedef size_t (*w14_fn)(void);
 
+/* ================= W15: multi-op LUT fusion (nested vs MSTR_PIPE) ================= */
+static size_t w15_nested(mstr s)
+{
+    size_t acc = 0;
+    mstr_scope {
+        mstr r = mstr_lower(mstr_replace_all(mstr_replace_all(mstr_upper(s), S(" "), S("_")), S("A"), S("@")));
+        acc = mstr_len(r) + (size_t)(unsigned char)mstr_ptr(&r)[0];
+    }
+    return acc;
+}
+static size_t w15_pipe(mstr s)
+{
+    size_t acc = 0;
+    mstr_scope {
+        mstr r = MSTR_PIPE(s, mstr_upper, mstr_replace_all(S(" "), S("_")),
+                           mstr_replace_all(S("A"), S("@")), mstr_lower);
+        acc = mstr_len(r) + (size_t)(unsigned char)mstr_ptr(&r)[0];
+    }
+    return acc;
+}
+static size_t w15_sso_nested(void) { return w15_nested(g_w9_sso_m); }
+static size_t w15_sso_pipe(void) { return w15_pipe(g_w9_sso_m); }
+static size_t w15_110_nested(void) { return w15_nested(g_w9_110_m); }
+static size_t w15_110_pipe(void) { return w15_pipe(g_w9_110_m); }
+static size_t w15_1k_nested(void) { return w15_nested(g_w9_1k_m); }
+static size_t w15_1k_pipe(void) { return w15_pipe(g_w9_1k_m); }
+
 /* ================= harness ================= */
 typedef size_t (*w1_fn)(const char *, char *, size_t);
 typedef size_t (*w2_fn)(const char *);
@@ -1762,7 +1789,7 @@ int main(int argc, char **argv)
     mstr_allocator a;
     char ref[512], got[512];
     size_t rn, gn, i;
-    row r1[6], r2[6], r14[4];
+    row r1[6], r2[6], r14[4], r15[6];
     w3_row r3[6], r4[7], r5[6], r6[4], r7[4], r8[4], r9[4], r10[4], r11[4], r12[8], r13[9];
     w1_fn f1[6] = {w1_malloc_steps, w1_malloc_fused, w1_sds, w1_mstr_nested, w1_mstr_pipe, w1_mstr_fused};
     w2_fn f2[6] = {w2_mstr_each, w2_mstr_each_prebuilt, w2_mstr_split, w2_sds, w2_malloc_dup, w2_malloc_scan};
@@ -1887,6 +1914,18 @@ int main(int argc, char **argv)
     r14[2] = run_w14("nested: repeat->slice 44B", w14_nested_long, 5000);
     r14[3] = run_w14("MSTR_PIPE: repeat->slice 44B", w14_pipe_long, 200000);
     print_rows("W14: push/pull fusion (repeat(10k)->upper->cat->slice)", r14, 4, md, 0);
+    if (w15_sso_nested() != w15_sso_pipe() || w15_110_nested() != w15_110_pipe() ||
+        w15_1k_nested() != w15_1k_pipe()) {
+        fprintf(stderr, "W15 mismatch\n");
+        return 1;
+    }
+    r15[0] = run_w14("nested: 4-op LUT SSO (21B)", w15_sso_nested, 200000);
+    r15[1] = run_w14("MSTR_PIPE: 4-op LUT SSO (21B)", w15_sso_pipe, 200000);
+    r15[2] = run_w14("nested: 4-op LUT (110B)", w15_110_nested, 100000);
+    r15[3] = run_w14("MSTR_PIPE: 4-op LUT (110B)", w15_110_pipe, 100000);
+    r15[4] = run_w14("nested: 4-op LUT (1KB)", w15_1k_nested, 50000);
+    r15[5] = run_w14("MSTR_PIPE: 4-op LUT (1KB)", w15_1k_pipe, 50000);
+    print_rows("W15: multi-op LUT fusion (upper->repl->repl->lower)", r15, 6, md, 0);
     free(g_w12_ooc_buf);
     return g_sink == 0;
 }
