@@ -1051,8 +1051,8 @@ static void test_pipe_eq_and_find(void)
     /* 4. Differential test: 1000 random pipelines (including mixed chains) vs materialized */
     {
         static char sbuf[128];
-        static char fbuf[4][8];
-        static char tbuf[4][8];
+        static char fbuf[5][8];
+        static char tbuf[5][8];
         static const char alpha[] = {'a', 'b', 'c', ' ', '\t'};
         int it;
         for (it = 0; it < 1000; it++) mstr_scope {
