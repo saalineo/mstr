@@ -59,6 +59,9 @@ extern mstr mstr_test_pipe_repl_tiled_(mstr s, const mstr *froms, const mstr *to
 extern int mstr_test_cset_mode_(mstr chars);
 extern size_t mstr_test_find_any_scalar_(mstr hay, mstr chars);
 extern mstr mstr_test_trim_chars_scalar_(mstr s, mstr chars);
+extern uint64_t mstr_test_odd_backslash64_(uint64_t bs, uint64_t *prev_escaped);
+extern uint64_t mstr_test_prefix_xor64_swar_(uint64_t x);
+extern uint64_t mstr_test_prefix_xor64_(uint64_t x);
 
 static int g_run, g_fail;
 
@@ -1726,6 +1729,126 @@ static void test_cset_simd(void)
     }
 }
 
+static void test_csv_and_quoted(void)
+{
+    /* 1. SWAR odd-backslash run detection & prefix-XOR (and PCLMULQDQ equivalence) */
+    {
+        uint64_t pats[6] = {
+            0u, ~UINT64_C(0), UINT64_C(0x8000000000000001),
+            UINT64_C(0xC000000000000003), UINT64_C(0x5555555555555555),
+            UINT64_C(0x0123456789ABCDEF)
+        };
+        size_t pi;
+        for (pi = 0u; pi < 6u; pi++) {
+            uint64_t prev_sw = 0u, prev_ref = 0u;
+            unsigned bit;
+            uint64_t ref_esc = 0u;
+            for (bit = 0u; bit < 64u; bit++) {
+                if (prev_ref) {
+                    ref_esc |= (UINT64_C(1) << bit);
+                    prev_ref = 0u;
+                } else {
+                    prev_ref = (pats[pi] >> bit) & 1u;
+                }
+            }
+            CHECK(mstr_test_odd_backslash64_(pats[pi], &prev_sw) == ref_esc);
+            CHECK(prev_sw == prev_ref);
+            CHECK(mstr_test_prefix_xor64_(pats[pi]) == mstr_test_prefix_xor64_swar_(pats[pi]));
+        }
+    }
+
+    /* 2. mstr_csv_each: escaped quotes, empty fields, embedded delims, multiline, malformed */
+    mstr_scope {
+        size_t n = 0u;
+        mstr toks[16];
+        size_t before;
+        mstr s = S("a,,\"b,c\",\"d\"\"e\",\"l1\nl2\",");
+        before = mstr_debug_arena_used_();
+        mstr_csv_each(tok, s) {
+            CHECK(n < 16u);
+            toks[n++] = tok;
+        }
+        CHECK(mstr_debug_arena_used_() == before); /* zero-allocation iterator */
+        CHECK(n == 6u);
+        CHECK(mstr_eq(toks[0], S("a")));
+        CHECK(mstr_eq(toks[1], S("")));
+        CHECK(mstr_eq(toks[2], S("\"b,c\"")));
+        CHECK(mstr_eq(toks[3], S("\"d\"\"e\"")));
+        CHECK(mstr_eq(toks[4], S("\"l1\nl2\"")));
+        CHECK(mstr_eq(toks[5], S("")));
+
+        /* Unescape only when requested */
+        before = mstr_debug_arena_used_();
+        CHECK(mstr_eq(mstr_unescape(toks[0], '"', '"'), S("a")));
+        CHECK(mstr_eq(mstr_unescape(toks[2], '"', '"'), S("b,c")));
+        CHECK(mstr_eq(mstr_unescape(toks[4], '"', '"'), S("l1\nl2")));
+        CHECK(mstr_debug_arena_used_() == before); /* no internal escapes -> 0 alloc */
+        CHECK(mstr_eq(mstr_unescape(toks[3], '"', '"'), S("d\"e")));
+    }
+
+    /* Empty input & empty quoted field & break early */
+    mstr_scope {
+        size_t n = 0u;
+        mstr last = S("");
+        mstr_csv_each(tok, S("")) { last = tok; n++; }
+        CHECK(n == 1u && mstr_is_empty(last));
+
+        n = 0u;
+        mstr_csv_each(tok, S("\"\",x")) {
+            if (n == 0u) CHECK(mstr_eq(mstr_unescape(tok, '"', '"'), S("")));
+            n++;
+        }
+        CHECK(n == 2u);
+
+        n = 0u;
+        mstr_csv_each(tok, S("a,b,c")) {
+            (void)tok;
+            n++;
+            if (n == 2u) break;
+        }
+        CHECK(n == 2u);
+    }
+
+    /* Malformed CSV input: unclosed quote, stray quote, lone quote */
+    mstr_scope {
+        size_t n = 0u;
+        mstr *a = mstr_split_quoted(S("\"unclosed,still,one"), ',', '"', '"', &n);
+        CHECK(n == 1u && mstr_eq(a[0], S("\"unclosed,still,one")));
+        CHECK(mstr_eq(mstr_unescape(a[0], '"', '"'), S("\"unclosed,still,one")));
+
+        mstr *b = mstr_split_quoted(S("a\"b,c\"d,e"), ',', '"', '"', &n);
+        CHECK(n == 2u && mstr_eq(b[0], S("a\"b,c\"d")) && mstr_eq(b[1], S("e")));
+
+        mstr *c = mstr_split_quoted(S("\""), ',', '"', '"', &n);
+        CHECK(n == 1u && mstr_eq(c[0], S("\"")));
+        CHECK(mstr_eq(mstr_unescape(c[0], '"', '"'), S("\"")));
+    }
+
+    /* 3. Backslash-escaped quoted splitting across 64-byte block boundaries */
+    mstr_scope {
+        /* Place \\\" (escaped backslash + escaped quote) and \\" (escaped backslash + closing quote) across byte 64 */
+        char buf[160];
+        size_t n = 0u;
+        mstr *parts;
+        memset(buf, 'x', sizeof buf);
+        buf[0] = '"';
+        buf[62] = '\\'; buf[63] = '\\'; buf[64] = '\\'; buf[65] = '"'; /* escaped \ + escaped " across 64B! */
+        buf[66] = ','; /* still inside quotes! */
+        buf[67] = '\\'; buf[68] = '\\'; buf[69] = '"'; /* escaped \ + CLOSING " */
+        buf[70] = ','; /* real delimiter outside quotes! */
+        buf[71] = 'y';
+        parts = mstr_split_quoted(mstr_from_n(buf, 72u), ',', '"', '\\', &n);
+        CHECK(n == 2u);
+        CHECK(mstr_len(parts[0]) == 70u);
+        CHECK(mstr_eq(parts[1], S("y")));
+
+        /* Unescape JSON-style escapes */
+        CHECK(mstr_eq(mstr_unescape(S("\"a\\\"b\\\\c\\n\\t\""), '"', '\\'), S("a\"b\\c\n\t")));
+        /* Trailing backslash in malformed input */
+        CHECK(mstr_eq(mstr_unescape(S("\"abc\\"), '"', '\\'), S("\"abc\\")));
+    }
+}
+
 int main(void)
 {
     test_bit_helpers();
@@ -1747,6 +1870,7 @@ int main(void)
     test_utf8_crossing_block_boundaries();
     test_split_annotations_tiling_boundaries();
     test_cset_simd();
+    test_csv_and_quoted();
     printf("simd_enabled=%d little_endian=%d: %d checks, %d failed\n",
            mstr_test_simd_enabled_(), mstr_test_little_endian_(), g_run, g_fail);
     return g_fail != 0;

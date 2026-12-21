@@ -439,6 +439,31 @@ static inline mstr mstr_lines_mode_(void)
 mstr *mstr_split(mstr s, mstr delim, size_t *count);
 mstr *mstr_split_any(mstr s, mstr delims, size_t *count);
 
+/* Quoted / CSV parsing (zero-copy raw slices; unescape only when requested).
+ *
+ * Supported CSV semantics:
+ * - `mstr_csv_each(tok, s)`: zero-allocation RFC-4180 field iterator over a
+ *   record/input (`delim = ','`, `quote = '"'`, `escape = '"'`). Commas and
+ *   newlines (`\n`, `\r\n`) inside `"..."` are ignored; `""` inside quotes
+ *   preserves quote state; empty fields (`"a,,b,"`) yield empty tokens; an
+ *   unclosed quote runs safely to the end of `s`. Yields raw slices (`VIEW`/`SSO`).
+ * - `mstr_split_quoted(s, delim, quote, escape, &count)`: splits `s` on `delim`
+ *   outside `quote`..`quote`, returning raw slices in the current scope.
+ *   `escape == quote` uses doubled-quote escaping (`""`); `escape == '\\'` (or
+ *   any other non-NUL char != `quote`) uses odd-escape-run detection (`\"`, `\\`);
+ *   `escape == '\0'` disables escaping. `quote == '\0'` disables quoting.
+ * - `mstr_unescape(field, quote, escape)`: strips matching outer `quote`s and
+ *   unescapes `""` -> `"` (when `escape == quote`) or `\c` -> `c` (with `\n`,
+ *   `\r`, `\t` mapped to LF/CR/TAB when `escape == '\\'`). Zero-allocation
+ *   when `field` has no outer quotes and no escape sequences. */
+int mstr_csv_next_(mstr *tok, mstr *it);
+#define mstr_csv_each(tok, s)                                                   \
+    for (mstr tok = mstr_empty(),                                               \
+              mstr_it_[3] = {(s), mstr_empty(), mstr_empty()};                  \
+         mstr_csv_next_(&tok, mstr_it_);)
+mstr *mstr_split_quoted(mstr s, char delim, char quote, char escape, size_t *count);
+mstr mstr_unescape(mstr field, char quote, char escape);
+
 /* C interop 
  * SSO -> inline buffer (valid as long as *s); REGION/STATIC -> ptr; VIEW -> ptr
  * if the next byte is '\0', else a NUL-terminated copy in the current scope.

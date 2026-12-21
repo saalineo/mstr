@@ -41,6 +41,9 @@
 #else
 #define MSTR_UTF8_SSSE3 0
 #endif
+#if defined(__PCLMUL__)
+#include <wmmintrin.h>
+#endif
 #define MSTR_UTF8_NEON 0
 #include <emmintrin.h>
 #elif !defined(MSTR_NO_SIMD) && (defined(__aarch64__) || defined(_M_ARM64)) && MSTR_LITTLE_ENDIAN_
@@ -3127,6 +3130,283 @@ mstr *mstr_split_any(mstr s, mstr delims, size_t *count)
     return out;
 }
 
+static inline uint64_t odd_backslash_mask64_(uint64_t bs, uint64_t *prev_escaped)
+{
+    uint64_t bs_eff = bs & ~*prev_escaped;
+    uint64_t starts = bs_eff & ~(bs_eff << 1u);
+    uint64_t even_carries = bs_eff + (starts & UINT64_C(0x5555555555555555));
+    uint64_t odd_carries = bs_eff + (starts & UINT64_C(0xAAAAAAAAAAAAAAAA));
+    uint64_t even_escaped = (even_carries ^ bs_eff) & UINT64_C(0xAAAAAAAAAAAAAAAA);
+    uint64_t odd_escaped = (odd_carries ^ bs_eff) & UINT64_C(0x5555555555555555);
+    uint64_t escaped = even_escaped | odd_escaped | *prev_escaped;
+    *prev_escaped = (uint64_t)(odd_carries < bs_eff);
+    return escaped;
+}
+
+static inline uint64_t prefix_xor64_swar_(uint64_t x)
+{
+    x ^= x << 1u;
+    x ^= x << 2u;
+    x ^= x << 4u;
+    x ^= x << 8u;
+    x ^= x << 16u;
+    x ^= x << 32u;
+    return x;
+}
+
+static inline uint64_t prefix_xor64_(uint64_t x)
+{
+#if !defined(MSTR_NO_SIMD) && defined(__PCLMUL__) && (defined(__SSE2__) || defined(__AVX2__))
+    __m128i vx = _mm_cvtsi64_si128((long long)x);
+    __m128i all1 = _mm_set1_epi8(-1);
+    return (uint64_t)_mm_cvtsi128_si64(_mm_clmulepi64_si128(vx, all1, 0));
+#elif !defined(MSTR_NO_SIMD) && defined(__ARM_FEATURE_CRYPTO) && (defined(__aarch64__) || defined(_M_ARM64))
+    return (uint64_t)vmull_p64((poly64_t)x, ~(poly64_t)0);
+#else
+    return prefix_xor64_swar_(x);
+#endif
+}
+
+static uint64_t quoted_block_delims64_(const char *p, unsigned char delim, unsigned char quote,
+                                       unsigned char escape, uint64_t *in_quote, uint64_t *prev_escaped)
+{
+    uint64_t dm = iter_mask64_(p, delim);
+    uint64_t qm = (quote != 0u) ? iter_mask64_(p, quote) : 0u;
+    uint64_t in_q;
+    if (quote != 0u && escape != 0u && escape != quote) {
+        uint64_t bs = iter_mask64_(p, escape);
+        uint64_t esc = odd_backslash_mask64_(bs, prev_escaped);
+        qm &= ~esc;
+    }
+    in_q = prefix_xor64_(qm) ^ *in_quote;
+    *in_quote = ((in_q >> 63u) != 0u) ? ~UINT64_C(0) : 0u;
+    return dm & ~in_q;
+}
+
+int mstr_csv_next_(mstr *tok, mstr *it)
+{
+    size_t pos, n, scan;
+    uint64_t mask, in_quote;
+    const char *p;
+
+    if (it[2].b[0]) return 0;
+    if (!it[2].b[1]) {
+        MSTR_VALIDATE_(&it[0]);
+        it[2].b[1] = 1;
+        pos = 0u;
+        mask = 0u;
+        memcpy(it[2].b + 8, &pos, sizeof pos);
+        memcpy(it[2].b + 16, &mask, sizeof mask);
+    } else {
+        memcpy(&pos, it[2].b + 8, sizeof pos);
+        memcpy(&mask, it[2].b + 16, sizeof mask);
+    }
+
+    p = iter_raw_ptr_(&it[0]);
+    n = iter_raw_len_(&it[0]);
+
+    if (mask != 0u) {
+        size_t block_base = pos - (size_t)it[2].b[4];
+        unsigned tz = iter_ctz64_(mask);
+        size_t hit = block_base + tz;
+        size_t next_pos = hit + 1u;
+        mask &= mask - 1u;
+        iter_set_tok_(tok, &it[0], p, pos, hit - pos);
+        it[2].b[4] = (unsigned char)(tz + 1u);
+        memcpy(it[2].b + 8, &next_pos, sizeof next_pos);
+        memcpy(it[2].b + 16, &mask, sizeof mask);
+        return 1;
+    }
+
+    if (pos >= n) {
+        it[2].b[0] = 1;
+        if (it[2].b[3]) {
+            it[2].b[3] = 0;
+            *tok = mstr_empty();
+            return 1;
+        }
+        if (n == 0u && !it[2].b[5]) {
+            it[2].b[5] = 1;
+            *tok = mstr_empty();
+            return 1;
+        }
+        return 0;
+    }
+
+    in_quote = it[2].b[2] ? ~UINT64_C(0) : 0u;
+    scan = pos;
+    if (n >= MSTR_SIMD_MIN_LEN) {
+        while (n - scan >= 64u) {
+            uint64_t prev_esc = 0u;
+            uint64_t m = quoted_block_delims64_(p + scan, (unsigned char)',', (unsigned char)'"',
+                                                (unsigned char)'"', &in_quote, &prev_esc);
+            if (m != 0u) {
+                unsigned tz = iter_ctz64_(m);
+                size_t hit = scan + tz;
+                size_t next_pos = hit + 1u;
+                m &= m - 1u;
+                iter_set_tok_(tok, &it[0], p, pos, hit - pos);
+                it[2].b[2] = (unsigned char)(in_quote != 0u);
+                it[2].b[3] = (unsigned char)(next_pos == n);
+                it[2].b[4] = (unsigned char)(tz + 1u);
+                memcpy(it[2].b + 8, &next_pos, sizeof next_pos);
+                memcpy(it[2].b + 16, &m, sizeof m);
+                return 1;
+            }
+            scan += 64u;
+        }
+    }
+    for (; scan < n; scan++) {
+        unsigned char c = (unsigned char)p[scan];
+        if (c == (unsigned char)'"') {
+            in_quote = ~in_quote;
+        } else if (c == (unsigned char)',' && in_quote == 0u) {
+            size_t next_pos = scan + 1u;
+            iter_set_tok_(tok, &it[0], p, pos, scan - pos);
+            it[2].b[2] = 0u;
+            it[2].b[3] = (unsigned char)(next_pos == n);
+            it[2].b[4] = 0u;
+            memcpy(it[2].b + 8, &next_pos, sizeof next_pos);
+            mask = 0u;
+            memcpy(it[2].b + 16, &mask, sizeof mask);
+            return 1;
+        }
+    }
+    it[2].b[0] = 1;
+    it[2].b[2] = (unsigned char)(in_quote != 0u);
+    iter_set_tok_(tok, &it[0], p, pos, n - pos);
+    return 1;
+}
+
+mstr *mstr_split_quoted(mstr s, char delim, char quote, char escape, size_t *count)
+{
+    size_t n = mstr_len_p_(&s);
+    const char *p = iter_raw_ptr_(&s);
+    size_t stack_offs[SPLIT_STACK_CAP];
+    size_t *offs = stack_offs;
+    size_t cap = SPLIT_STACK_CAP, k = 0u, ntok, i, start, scan = 0u;
+    uint64_t in_quote = 0u, prev_esc = 0u;
+    unsigned char dch = (unsigned char)delim;
+    unsigned char qch = (unsigned char)quote;
+    unsigned char ech = (unsigned char)escape;
+    mstr *out;
+
+    if (n >= MSTR_SIMD_MIN_LEN) {
+        while (n - scan >= 64u) {
+            uint64_t m = quoted_block_delims64_(p + scan, dch, qch, ech, &in_quote, &prev_esc);
+            while (m != 0u) {
+                unsigned tz = iter_ctz64_(m);
+                m &= m - 1u;
+                if (k == cap) offs = split_grow_(offs, &cap, stack_offs);
+                offs[k++] = scan + tz;
+            }
+            scan += 64u;
+        }
+    }
+    for (; scan < n; scan++) {
+        unsigned char c = (unsigned char)p[scan];
+        if (qch != 0u && ech != 0u && ech != qch) {
+            if (prev_esc) {
+                prev_esc = 0u;
+                continue;
+            }
+            if (c == ech) {
+                prev_esc = 1u;
+                continue;
+            }
+        }
+        if (qch != 0u && c == qch) {
+            in_quote = ~in_quote;
+        } else if (c == dch && in_quote == 0u) {
+            if (k == cap) offs = split_grow_(offs, &cap, stack_offs);
+            offs[k++] = scan;
+        }
+    }
+
+    ntok = add_(k, 1u);
+    out = (mstr *)mstr_scope_alloc(mul_(ntok, sizeof(mstr)));
+    start = 0u;
+    for (i = 0u; i < k; i++) {
+        size_t end = offs[i];
+        iter_set_tok_(&out[i], &s, p, start, end - start);
+        start = end + 1u;
+    }
+    iter_set_tok_(&out[k], &s, p, start, n - start);
+
+    if (offs != stack_offs) mm_free(offs);
+    if (count) *count = ntok;
+    return out;
+}
+
+mstr mstr_unescape(mstr field, char quote, char escape)
+{
+    size_t n = mstr_len_p_(&field);
+    const char *p = mstr_ptr(&field);
+    size_t b = 0u, e = n, out_len = 0u, i;
+    int has_esc = 0;
+    unsigned char qch = (unsigned char)quote;
+    unsigned char ech = (unsigned char)escape;
+    mstr out;
+    char *d;
+
+    if (qch != 0u && n >= 2u && (unsigned char)p[0] == qch && (unsigned char)p[n - 1u] == qch) {
+        b = 1u;
+        e = n - 1u;
+    }
+
+    if (ech != 0u) {
+        if (ech == qch && qch != 0u) {
+            for (i = b; i < e; i++) {
+                if ((unsigned char)p[i] == qch && i + 1u < e && (unsigned char)p[i + 1u] == qch) {
+                    has_esc = 1;
+                    i++;
+                }
+                out_len++;
+            }
+        } else {
+            for (i = b; i < e; i++) {
+                if ((unsigned char)p[i] == ech && i + 1u < e) {
+                    has_esc = 1;
+                    i++;
+                }
+                out_len++;
+            }
+        }
+    } else {
+        out_len = e - b;
+    }
+
+    if (!has_esc) return mstr_sub_(&field, b, e - b);
+    if (out_len == 0u) return mstr_empty();
+
+    d = new_(out_len, &out);
+    if (ech == qch && qch != 0u) {
+        for (i = b; i < e; i++) {
+            if ((unsigned char)p[i] == qch && i + 1u < e && (unsigned char)p[i + 1u] == qch) {
+                *d++ = (char)qch;
+                i++;
+            } else {
+                *d++ = p[i];
+            }
+        }
+    } else {
+        for (i = b; i < e; i++) {
+            if ((unsigned char)p[i] == ech && i + 1u < e) {
+                char nxt = p[++i];
+                if (ech == (unsigned char)'\\') {
+                    if (nxt == 'n') nxt = '\n';
+                    else if (nxt == 'r') nxt = '\r';
+                    else if (nxt == 't') nxt = '\t';
+                }
+                *d++ = nxt;
+            } else {
+                *d++ = p[i];
+            }
+        }
+    }
+    return out;
+}
+
 /* Ownership: boxes */
 
 mstr_box mstr_own(mstr s)
@@ -6142,4 +6422,10 @@ mstr mstr_test_trim_chars_scalar_(mstr s, mstr chars)
     while (e > b && cset_has_(&plan, (unsigned char)p[e - 1u])) e--;
     return mstr_sub_(&s, b, e - b);
 }
+uint64_t mstr_test_odd_backslash64_(uint64_t bs, uint64_t *prev_escaped)
+{
+    return odd_backslash_mask64_(bs, prev_escaped);
+}
+uint64_t mstr_test_prefix_xor64_swar_(uint64_t x) { return prefix_xor64_swar_(x); }
+uint64_t mstr_test_prefix_xor64_(uint64_t x) { return prefix_xor64_(x); }
 #endif
