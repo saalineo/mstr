@@ -558,6 +558,7 @@ uint64_t mstr_shared_fp_raw_(const mstr_shared *sh); /* diagnostics only: 0 = un
  * A slice never splits a sequence. */
 uint32_t mstr_u8_decode(const char *p, size_t n, size_t *adv, int *ok); /* n >= 1; *adv >= 1 */
 int mstr_u8_valid(mstr s);                 /* 1 iff the whole string is well-formed UTF-8 */
+mstr mstr_u8_sanitize(mstr s);             /* zero-copy if valid; else replaces malformed subparts with U+FFFD */
 size_t mstr_u8_count(mstr s);              /* decoded units (== code points when valid) */
 mstr mstr_u8_from_cp(uint32_t cp);         /* encode; invalid cp -> U+FFFD */
 uint32_t mstr_u8_cp(mstr ch);              /* first code point of ch (U+FFFD if ill-formed) */

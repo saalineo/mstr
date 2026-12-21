@@ -1902,6 +1902,112 @@ static void test_delim_index(void)
     }
 }
 
+static mstr ref_u8_sanitize_(mstr s)
+{
+    const char *p = mstr_ptr(&s);
+    size_t n = mstr_len(s), pos = 0u, adv, out_len = 0u, out_pos = 0u;
+    int ok;
+    while (pos < n) {
+        (void)mstr_u8_decode(p + pos, n - pos, &adv, &ok);
+        out_len += ok ? adv : 3u;
+        pos += adv;
+    }
+    char *buf = (char *)malloc(out_len ? out_len : 1u);
+    pos = 0u;
+    while (pos < n) {
+        (void)mstr_u8_decode(p + pos, n - pos, &adv, &ok);
+        if (ok) {
+            memcpy(buf + out_pos, p + pos, adv);
+            out_pos += adv;
+        } else {
+            buf[out_pos] = (char)0xEF;
+            buf[out_pos + 1u] = (char)0xBF;
+            buf[out_pos + 2u] = (char)0xBD;
+            out_pos += 3u;
+        }
+        pos += adv;
+    }
+    mstr r = mstr_from_n(buf, out_len);
+    free(buf);
+    return r;
+}
+
+static void test_u8_sanitize(void)
+{
+    /* 1. Valid input remains zero-copy (0 arena allocations, identical pointer) */
+    mstr_scope {
+        mstr ascii = mstr_repeat(S("valid_ascii_"), 20u);
+        mstr mb = mstr_repeat(S("\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80"), 20u);
+        mstr sso = S("\xC3\xA9t\xC3\xA9");
+        size_t before = mstr_debug_arena_used_();
+        mstr r_ascii = mstr_u8_sanitize(ascii);
+        mstr r_mb = mstr_u8_sanitize(mb);
+        mstr r_sso = mstr_u8_sanitize(sso);
+        mstr r_empty = mstr_u8_sanitize(mstr_empty());
+        CHECK(mstr_debug_arena_used_() == before);
+        CHECK(mstr_ptr(&r_ascii) == mstr_ptr(&ascii));
+        CHECK(mstr_ptr(&r_mb) == mstr_ptr(&mb));
+        CHECK(mstr_eq(r_sso, sso) && mstr_is_empty(r_empty));
+    }
+
+    /* 2. Malformed sequences at 64B/128B block boundaries + valid 4B sequence ending at 60 */
+    mstr_scope {
+        char buf[192];
+        size_t i;
+        /* Case A: valid 4-byte emoji at [57..60], invalid 0xFF at [64] */
+        memset(buf, 'a', sizeof buf);
+        memcpy(buf + 57u, "\xF0\x9F\x98\x80", 4u);
+        buf[64] = (char)0xFF;
+        mstr sA = mstr_from_n(buf, 128u);
+        mstr gotA = mstr_u8_sanitize(sA);
+        mstr expA = ref_u8_sanitize_(sA);
+        CHECK(mstr_u8_valid(gotA) == 1);
+        CHECK(mstr_u8_count(gotA) == mstr_u8_count(sA));
+        CHECK(mstr_eq(gotA, expA));
+
+        /* Case B: truncated 3-byte sequence straddling 64B boundary (62..64) + overlong at 127 */
+        memset(buf, 'b', sizeof buf);
+        buf[62] = (char)0xE2;
+        buf[63] = (char)0x82;
+        buf[64] = 'Z'; /* breaks 3-byte sequence -> 1 maximal subpart \xE2\x82 -> U+FFFD */
+        buf[127] = (char)0xC0;
+        buf[128] = (char)0xAF; /* overlong -> 2 maximal subparts -> 2x U+FFFD */
+        mstr sB = mstr_from_n(buf, 192u);
+        mstr gotB = mstr_u8_sanitize(sB);
+        mstr expB = ref_u8_sanitize_(sB);
+        CHECK(mstr_u8_valid(gotB) == 1);
+        CHECK(mstr_u8_count(gotB) == mstr_u8_count(sB));
+        CHECK(mstr_eq(gotB, expB));
+
+        /* Case C: maximal subpart for surrogate & >U+10FFFF */
+        mstr sC = mstr_from_n("\xED\xA0\x80\xF4\x90\x80\x80", 7u);
+        mstr gotC = mstr_u8_sanitize(sC);
+        mstr expC = ref_u8_sanitize_(sC);
+        CHECK(mstr_u8_valid(gotC) == 1);
+        CHECK(mstr_u8_count(gotC) == 7u); /* 7 single-byte maximal subparts -> 7x U+FFFD */
+        CHECK(mstr_eq(gotC, expC));
+
+        /* 3. Incomplete final sequences at exact 64B, 128B, and short lengths */
+        for (i = 1u; i <= 3u; i++) {
+            size_t lens[3] = { 10u, 64u, 128u };
+            size_t li;
+            for (li = 0u; li < 3u; li++) {
+                size_t len = lens[li];
+                memset(buf, 'x', len);
+                if (i == 1u) buf[len - 1u] = (char)0xC2;
+                else if (i == 2u) { buf[len - 2u] = (char)0xE2; buf[len - 1u] = (char)0x82; }
+                else { buf[len - 3u] = (char)0xF0; buf[len - 2u] = (char)0x9F; buf[len - 1u] = (char)0x98; }
+                mstr sI = mstr_from_n(buf, len);
+                mstr gotI = mstr_u8_sanitize(sI);
+                mstr expI = ref_u8_sanitize_(sI);
+                CHECK(mstr_u8_valid(gotI) == 1);
+                CHECK(mstr_u8_count(gotI) == mstr_u8_count(sI));
+                CHECK(mstr_eq(gotI, expI));
+            }
+        }
+    }
+}
+
 int main(void)
 {
     test_bit_helpers();
@@ -1925,6 +2031,7 @@ int main(void)
     test_cset_simd();
     test_csv_and_quoted();
     test_delim_index();
+    test_u8_sanitize();
     printf("simd_enabled=%d little_endian=%d: %d checks, %d failed\n",
            mstr_test_simd_enabled_(), mstr_test_little_endian_(), g_run, g_fail);
     return g_fail != 0;

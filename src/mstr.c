@@ -3801,47 +3801,71 @@ bad:
     return U8_REPL;
 }
 
-/* Preserved scalar UTF-8 validator (correctness reference). */
-static int mstr_u8_valid_scalar_(const char *p, size_t n)
+static int u8_valid_scalar_at_(const char *p, size_t n, size_t base, size_t *out_err)
 {
     size_t i = 0, adv;
     int ok;
     while (i < n) {
         (void)mstr_u8_decode(p + i, n - i, &adv, &ok);
-        if (!ok) return 0;
+        if (!ok) {
+            if (out_err) *out_err = base + i;
+            return 0;
+        }
         i += adv;
     }
     return 1;
 }
 
+#ifdef MSTR_TEST_SIMD
+/* Preserved scalar UTF-8 validator (correctness reference). */
+static int mstr_u8_valid_scalar_(const char *p, size_t n)
+{
+    return u8_valid_scalar_at_(p, n, 0u, 0);
+}
+#endif
+
 /* Short-input ASCII SWAR check using two 64-bit memcpy loads.
- * Falls back to mstr_u8_valid_scalar_ if any non-ASCII byte is encountered. */
-static int mstr_u8_valid_short_swar_(const char *p, size_t n)
+ * Falls back to u8_valid_scalar_at_ if any non-ASCII byte is encountered. */
+static int u8_valid_short_swar_at_(const char *p, size_t n, size_t base, size_t *out_err)
 {
     size_t i = 0;
     while (n - i >= 16u) {
         uint64_t lo = swar_load64_(p + i);
         uint64_t hi = swar_load64_(p + i + 8u);
         if (((lo | hi) & 0x8080808080808080ull) != 0) {
-            return mstr_u8_valid_scalar_(p + i, n - i);
+            return u8_valid_scalar_at_(p + i, n - i, base + i, out_err);
         }
         i += 16u;
     }
     if (n - i >= 8u) {
         if ((swar_load64_(p + i) & 0x8080808080808080ull) != 0) {
-            return mstr_u8_valid_scalar_(p + i, n - i);
+            return u8_valid_scalar_at_(p + i, n - i, base + i, out_err);
         }
         i += 8u;
     }
     for (; i < n; i++) {
         if ((unsigned char)p[i] >= 0x80u) {
-            return mstr_u8_valid_scalar_(p + i, n - i);
+            return u8_valid_scalar_at_(p + i, n - i, base + i, out_err);
         }
     }
     return 1;
 }
 
+#ifdef MSTR_TEST_SIMD
+static int mstr_u8_valid_short_swar_(const char *p, size_t n)
+{
+    return u8_valid_short_swar_at_(p, n, 0u, 0);
+}
+#endif
+
 #if MSTR_UTF8_AVX2 || MSTR_UTF8_SSSE3 || MSTR_UTF8_NEON
+static inline size_t u8_align_cp_start_(const char *p, size_t i)
+{
+    size_t start = (i >= 4u) ? (i - 4u) : 0u;
+    while (start > 0u && ((unsigned char)p[start] & 0xC0u) == 0x80u) start--;
+    return start;
+}
+
 static inline int u8_prev_incomplete_(const char *p, size_t i)
 {
     if (i == 0) return 0;
@@ -3939,7 +3963,7 @@ static inline __m256i u8_check_block_avx2_(__m256i cur, __m256i prev,
     return _mm256_xor_si256(special, must_cont);
 }
 
-static int mstr_u8_valid_simd_(const char *p, size_t n)
+static int u8_valid_simd_at_(const char *p, size_t n, size_t *out_err)
 {
     /* Duplicate 16-byte tables into both 128-bit lanes via stack copies */
     uint8_t b1h_dup[32], b1l_dup[32], b2h_dup[32];
@@ -3965,16 +3989,16 @@ static int mstr_u8_valid_simd_(const char *p, size_t n)
         if (_mm256_movemask_epi8(hi) == 0) {
             /* Pure ASCII block is valid only if previous block had no incomplete sequence. */
             if (u8_prev_incomplete_(p, i)) {
-                size_t back = i >= 4u ? 4u : i;
-                return mstr_u8_valid_scalar_(p + (i - back), n - (i - back));
+                size_t start = u8_align_cp_start_(p, i);
+                return u8_valid_scalar_at_(p + start, n - start, start, out_err);
             }
             prev = c1;
         } else {
             err = _mm256_or_si256(u8_check_block_avx2_(c0, prev, t1, t2, t3),
                                   u8_check_block_avx2_(c1, c0, t1, t2, t3));
             if (!_mm256_testz_si256(err, err)) {
-                size_t back = i >= 4u ? 4u : i;
-                return mstr_u8_valid_scalar_(p + (i - back), n - (i - back));
+                size_t start = u8_align_cp_start_(p, i);
+                return u8_valid_scalar_at_(p + start, n - start, start, out_err);
             }
             prev = c1;
         }
@@ -3992,14 +4016,14 @@ static int mstr_u8_valid_simd_(const char *p, size_t n)
         err = _mm256_or_si256(u8_check_block_avx2_(c0, prev, t1, t2, t3),
                               u8_check_block_avx2_(c1, c0, t1, t2, t3));
         if (!_mm256_testz_si256(err, err)) {
-            size_t back = i >= 4u ? 4u : i;
-            return mstr_u8_valid_scalar_(p + (i - back), n - (i - back));
+            size_t start = u8_align_cp_start_(p, i);
+            return u8_valid_scalar_at_(p + start, n - start, start, out_err);
         }
     } else if (n >= 1u) {
         /* Exact multiple of 64: reject incomplete sequence at end of input. */
-        if ((unsigned char)p[n - 1u] >= 0xC0u) return 0;
-        if (n >= 2u && (unsigned char)p[n - 2u] >= 0xE0u) return 0;
-        if (n >= 3u && (unsigned char)p[n - 3u] >= 0xF0u) return 0;
+        if ((unsigned char)p[n - 1u] >= 0xC0u) { if (out_err) *out_err = n - 1u; return 0; }
+        if (n >= 2u && (unsigned char)p[n - 2u] >= 0xE0u) { if (out_err) *out_err = n - 2u; return 0; }
+        if (n >= 3u && (unsigned char)p[n - 3u] >= 0xF0u) { if (out_err) *out_err = n - 3u; return 0; }
     }
     return 1;
 }
@@ -4033,7 +4057,7 @@ static inline __m128i u8_check_block_ssse3_(__m128i cur, __m128i prev,
     return _mm_xor_si128(s, m);
 }
 
-static int mstr_u8_valid_simd_(const char *p, size_t n)
+static int u8_valid_simd_at_(const char *p, size_t n, size_t *out_err)
 {
     __m128i t1 = _mm_loadu_si128((const __m128i *)(const void *)u8_b1_high_);
     __m128i t2 = _mm_loadu_si128((const __m128i *)(const void *)u8_b1_low_);
@@ -4049,8 +4073,8 @@ static int mstr_u8_valid_simd_(const char *p, size_t n)
         __m128i hi = _mm_or_si128(_mm_or_si128(c0, c1), _mm_or_si128(c2, c3));
         if (_mm_movemask_epi8(hi) == 0) {
             if (u8_prev_incomplete_(p, i)) {
-                size_t back = i >= 4u ? 4u : i;
-                return mstr_u8_valid_scalar_(p + (i - back), n - (i - back));
+                size_t start = u8_align_cp_start_(p, i);
+                return u8_valid_scalar_at_(p + start, n - start, start, out_err);
             }
             prev = c3;
         } else {
@@ -4060,8 +4084,8 @@ static int mstr_u8_valid_simd_(const char *p, size_t n)
                 _mm_or_si128(u8_check_block_ssse3_(c2, c1, t1, t2, t3),
                              u8_check_block_ssse3_(c3, c2, t1, t2, t3)));
             if (_mm_movemask_epi8(_mm_cmpeq_epi8(e, _mm_setzero_si128())) != 0xFFFF) {
-                size_t back = i >= 4u ? 4u : i;
-                return mstr_u8_valid_scalar_(p + (i - back), n - (i - back));
+                size_t start = u8_align_cp_start_(p, i);
+                return u8_valid_scalar_at_(p + start, n - start, start, out_err);
             }
             prev = c3;
         }
@@ -4083,13 +4107,13 @@ static int mstr_u8_valid_simd_(const char *p, size_t n)
             _mm_or_si128(u8_check_block_ssse3_(c2, c1, t1, t2, t3),
                          u8_check_block_ssse3_(c3, c2, t1, t2, t3)));
         if (_mm_movemask_epi8(_mm_cmpeq_epi8(e, _mm_setzero_si128())) != 0xFFFF) {
-            size_t back = i >= 4u ? 4u : i;
-            return mstr_u8_valid_scalar_(p + (i - back), n - (i - back));
+            size_t start = u8_align_cp_start_(p, i);
+            return u8_valid_scalar_at_(p + start, n - start, start, out_err);
         }
     } else if (n >= 1u) {
-        if ((unsigned char)p[n - 1u] >= 0xC0u) return 0;
-        if (n >= 2u && (unsigned char)p[n - 2u] >= 0xE0u) return 0;
-        if (n >= 3u && (unsigned char)p[n - 3u] >= 0xF0u) return 0;
+        if ((unsigned char)p[n - 1u] >= 0xC0u) { if (out_err) *out_err = n - 1u; return 0; }
+        if (n >= 2u && (unsigned char)p[n - 2u] >= 0xE0u) { if (out_err) *out_err = n - 2u; return 0; }
+        if (n >= 3u && (unsigned char)p[n - 3u] >= 0xF0u) { if (out_err) *out_err = n - 3u; return 0; }
     }
     return 1;
 }
@@ -4130,7 +4154,7 @@ static inline uint8x16_t u8_check_block_neon_(uint8x16_t cur, uint8x16_t prev,
     return veorq_u8(s, m);
 }
 
-static int mstr_u8_valid_simd_(const char *p, size_t n)
+static int u8_valid_simd_at_(const char *p, size_t n, size_t *out_err)
 {
     uint8x16_t t1 = vld1q_u8(u8_b1_high_);
     uint8x16_t t2 = vld1q_u8(u8_b1_low_);
@@ -4146,8 +4170,8 @@ static int mstr_u8_valid_simd_(const char *p, size_t n)
         uint8x16_t hi = vorrq_u8(vorrq_u8(c0, c1), vorrq_u8(c2, c3));
         if (vmaxvq_u8(hi) < 0x80u) {
             if (u8_prev_incomplete_(p, i)) {
-                size_t back = i >= 4u ? 4u : i;
-                return mstr_u8_valid_scalar_(p + (i - back), n - (i - back));
+                size_t start = u8_align_cp_start_(p, i);
+                return u8_valid_scalar_at_(p + start, n - start, start, out_err);
             }
             prev = c3;
         } else {
@@ -4157,8 +4181,8 @@ static int mstr_u8_valid_simd_(const char *p, size_t n)
                 vorrq_u8(u8_check_block_neon_(c2, c1, t1, t2, t3),
                          u8_check_block_neon_(c3, c2, t1, t2, t3)));
             if (vmaxvq_u8(e) != 0) {
-                size_t back = i >= 4u ? 4u : i;
-                return mstr_u8_valid_scalar_(p + (i - back), n - (i - back));
+                size_t start = u8_align_cp_start_(p, i);
+                return u8_valid_scalar_at_(p + start, n - start, start, out_err);
             }
             prev = c3;
         }
@@ -4180,18 +4204,18 @@ static int mstr_u8_valid_simd_(const char *p, size_t n)
             vorrq_u8(u8_check_block_neon_(c2, c1, t1, t2, t3),
                      u8_check_block_neon_(c3, c2, t1, t2, t3)));
         if (vmaxvq_u8(e) != 0) {
-            size_t back = i >= 4u ? 4u : i;
-            return mstr_u8_valid_scalar_(p + (i - back), n - (i - back));
+            size_t start = u8_align_cp_start_(p, i);
+            return u8_valid_scalar_at_(p + start, n - start, start, out_err);
         }
     } else if (n >= 1u) {
-        if ((unsigned char)p[n - 1u] >= 0xC0u) return 0;
-        if (n >= 2u && (unsigned char)p[n - 2u] >= 0xE0u) return 0;
-        if (n >= 3u && (unsigned char)p[n - 3u] >= 0xF0u) return 0;
+        if ((unsigned char)p[n - 1u] >= 0xC0u) { if (out_err) *out_err = n - 1u; return 0; }
+        if (n >= 2u && (unsigned char)p[n - 2u] >= 0xE0u) { if (out_err) *out_err = n - 2u; return 0; }
+        if (n >= 3u && (unsigned char)p[n - 3u] >= 0xF0u) { if (out_err) *out_err = n - 3u; return 0; }
     }
     return 1;
 }
 #elif MSTR_SIMD_SSE2
-static int mstr_u8_valid_simd_(const char *p, size_t n)
+static int u8_valid_simd_at_(const char *p, size_t n, size_t *out_err)
 {
     size_t i = 0;
     while (n - i >= 64u) {
@@ -4201,28 +4225,73 @@ static int mstr_u8_valid_simd_(const char *p, size_t n)
         __m128i c3 = _mm_loadu_si128((const __m128i *)(const void *)(p + i + 48u));
         __m128i hi = _mm_or_si128(_mm_or_si128(c0, c1), _mm_or_si128(c2, c3));
         if (_mm_movemask_epi8(hi) != 0) {
-            return mstr_u8_valid_scalar_(p + i, n - i);
+            return u8_valid_scalar_at_(p + i, n - i, i, out_err);
         }
         i += 64u;
     }
-    return mstr_u8_valid_short_swar_(p + i, n - i);
+    return u8_valid_short_swar_at_(p + i, n - i, i, out_err);
 }
 #else
-static int mstr_u8_valid_simd_(const char *p, size_t n)
+static int u8_valid_simd_at_(const char *p, size_t n, size_t *out_err)
 {
-    return mstr_u8_valid_short_swar_(p, n);
+    return u8_valid_short_swar_at_(p, n, 0u, out_err);
 }
 #endif
 
+static int u8_valid_bytes_at_(const char *p, size_t n, size_t *out_err)
+{
+    if (n < 64u) return u8_valid_short_swar_at_(p, n, 0u, out_err);
+    return u8_valid_simd_at_(p, n, out_err);
+}
+
 static int mstr_u8_valid_bytes_(const char *p, size_t n)
 {
-    if (n < 64u) return mstr_u8_valid_short_swar_(p, n);
-    return mstr_u8_valid_simd_(p, n);
+    return u8_valid_bytes_at_(p, n, 0);
 }
 
 int mstr_u8_valid(mstr s)
 {
     return mstr_u8_valid_bytes_(mstr_ptr(&s), mstr_len(s));
+}
+
+mstr mstr_u8_sanitize(mstr s)
+{
+    const char *p = mstr_ptr(&s);
+    size_t n = mstr_len_p_(&s);
+    size_t err_pos = 0u, pos, out_len, out_pos, adv;
+    int ok;
+    mstr out;
+    char *d;
+
+    if (u8_valid_bytes_at_(p, n, &err_pos)) return s; /* valid fast path: zero-copy */
+
+    /* err_pos is already on the exact first invalid maximal-subpart boundary! */
+    out_len = err_pos;
+    pos = err_pos;
+    while (pos < n) {
+        (void)mstr_u8_decode(p + pos, n - pos, &adv, &ok);
+        out_len = add_(out_len, ok ? adv : 3u);
+        pos += adv;
+    }
+
+    d = new_(out_len, &out);
+    if (err_pos > 0u) memcpy(d, p, err_pos);
+    out_pos = err_pos;
+    pos = err_pos;
+    while (pos < n) {
+        (void)mstr_u8_decode(p + pos, n - pos, &adv, &ok);
+        if (ok) {
+            memcpy(d + out_pos, p + pos, adv);
+            out_pos += adv;
+        } else {
+            d[out_pos] = (char)0xEF;
+            d[out_pos + 1u] = (char)0xBF;
+            d[out_pos + 2u] = (char)0xBD;
+            out_pos += 3u;
+        }
+        pos += adv;
+    }
+    return out;
 }
 
 static size_t mstr_u8_count_scalar_(const char *p, size_t n)
