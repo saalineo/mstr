@@ -583,6 +583,10 @@ mstr_pipe_t mstr_pipe_begin_(mstr x);
 mstr mstr_pipe_hop_(mstr_pipe_t *p, mstr step_result); /* stores and returns the new live value */
 mstr mstr_pipe_end_(mstr_pipe_t *p);
 mstr mstr_pipe_flush_(mstr_pipe_t *p);
+int mstr_pipe_eq(mstr_pipe_t *p, mstr target);
+size_t mstr_pipe_find(mstr_pipe_t *p, mstr needle);
+int mstr_xf_eq(mstr s, const mstr_xf_op *ops, unsigned nops, mstr target);
+size_t mstr_xf_find(mstr s, const mstr_xf_op *ops, unsigned nops, mstr needle);
 mstr mstr_pipe_push_trim_(mstr_pipe_t *p, int left, int right);
 mstr mstr_pipe_push_slice_(mstr_pipe_t *p, size_t begin, size_t end, const char *file, int line);
 mstr mstr_pipe_push_case_(mstr_pipe_t *p, mstr_ascii_case mode);
@@ -625,6 +629,18 @@ mstr mstr_pipe_push_repeat_(mstr_pipe_t *p, size_t count);
         mstr_pipe_t mstr_pp_ = mstr_pipe_begin_(x);                             \
         MSTR_PIPE_STEPS_(__VA_ARGS__)                                           \
         mstr_pipe_end_(&mstr_pp_);                                              \
+    })
+#define MSTR_PIPE_EQ(x, target, ...)                                            \
+    __extension__({                                                             \
+        mstr_pipe_t mstr_pp_ = mstr_pipe_begin_(x);                             \
+        MSTR_PIPE_STEPS_(__VA_ARGS__)                                           \
+        mstr_pipe_eq(&mstr_pp_, (target));                                      \
+    })
+#define MSTR_PIPE_FIND(x, needle, ...)                                          \
+    __extension__({                                                             \
+        mstr_pipe_t mstr_pp_ = mstr_pipe_begin_(x);                             \
+        MSTR_PIPE_STEPS_(__VA_ARGS__)                                           \
+        mstr_pipe_find(&mstr_pp_, (needle));                                    \
     })
 #endif
 

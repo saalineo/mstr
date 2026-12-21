@@ -4114,6 +4114,55 @@ static void pipe_lut_apply_case_(unsigned char *map, mstr_ascii_case mode)
     }
 }
 
+static void pipe_fused_analyze_(mstr cur, const mstr_xf_op *ops, unsigned count,
+                                size_t *out_lo, size_t *out_hi, int *out_has_map,
+                                unsigned char *map)
+{
+    const char *base = mstr_ptr(&cur);
+    size_t lo = 0u, hi = mstr_len(cur);
+    int has_map = 0;
+    unsigned k, c;
+
+    for (c = 0u; c < 256u; c++) map[c] = (unsigned char)c;
+
+    for (k = 0u; k < count; k++) {
+        const mstr_xf_op *op = &ops[k];
+        if (op->kind == MSTR_XF_TRIM_) {
+            if (!has_map) {
+                size_t tb = 0u, te = 0u;
+                trim_bounds_(base + lo, hi - lo, op->a, op->b, &tb, &te);
+                hi = lo + te;
+                lo += tb;
+            } else {
+                if (op->a) while (lo < hi && is_ws_((char)map[(unsigned char)base[lo]])) lo++;
+                if (op->b) while (hi > lo && is_ws_((char)map[(unsigned char)base[hi - 1u]])) hi--;
+            }
+        } else if (op->kind == MSTR_XF_SLICE_) {
+            size_t cur_len = hi - lo;
+            if (op->u0 > op->u1 || op->u1 > cur_len) {
+                mstr_fail_(op->file, op->line, "mstr_slice: range out of bounds");
+            }
+            hi = lo + op->u1;
+            lo += op->u0;
+        } else if (op->kind == MSTR_XF_CASE_) {
+            if (k + 1u < count && ops[k + 1u].kind == MSTR_XF_CASE_) continue;
+            pipe_lut_apply_case_(map, (mstr_ascii_case)op->a);
+            has_map = 1;
+        } else if (op->kind == MSTR_XF_REPL1_) {
+            unsigned char f1 = (unsigned char)op->a;
+            unsigned char t1 = (unsigned char)op->b;
+            if (f1 == t1) continue;
+            for (c = 0u; c < 256u; c++) {
+                if (map[c] == f1) map[c] = t1;
+            }
+            has_map = 1;
+        }
+    }
+    *out_lo = lo;
+    *out_hi = hi;
+    *out_has_map = has_map;
+}
+
 static mstr pipe_exec_fused_run_(mstr cur, const mstr_xf_op *ops, unsigned count)
 {
     enum {
@@ -4438,13 +4487,10 @@ static void pipe_eval_into_buf_(mstr base_val, const mstr_xf_op *ops, const size
     mstr_fail_(0, 0, "mstr_pipe: unsupported descriptor in demand slice");
 }
 
-static mstr pipe_exec_pull_slice_(mstr base_val, const mstr_xf_op *ops, unsigned count)
+static size_t pipe_pull_compute_lens_(mstr base_val, const mstr_xf_op *ops, unsigned count,
+                                      size_t *lens)
 {
-    size_t lens[MSTR_PIPE_MAX_ + 1u];
-    size_t out_len;
     unsigned k;
-    mstr out;
-    char *d;
     lens[0] = mstr_len(base_val);
     for (k = 0u; k < count; k++) {
         const mstr_xf_op *op = &ops[k];
@@ -4463,7 +4509,15 @@ static mstr pipe_exec_pull_slice_(mstr base_val, const mstr_xf_op *ops, unsigned
             mstr_fail_(0, 0, "mstr_pipe: unsupported descriptor in length pass");
         }
     }
-    out_len = lens[count];
+    return lens[count];
+}
+
+static mstr pipe_exec_pull_slice_(mstr base_val, const mstr_xf_op *ops, unsigned count)
+{
+    size_t lens[MSTR_PIPE_MAX_ + 1u];
+    size_t out_len = pipe_pull_compute_lens_(base_val, ops, count, lens);
+    mstr out;
+    char *d;
     if (out_len == 0u) return mstr_empty();
     if (out_len <= MSTR_SSO_MAX) {
         out = mstr_empty();
@@ -4496,17 +4550,28 @@ enum {
     MSTR_TILE_THRESHOLD_ = 262144u
 };
 
+enum {
+    PIPE_REPL_MODE_SIZE_ = 0,
+    PIPE_REPL_MODE_EMIT_ = 1,
+    PIPE_REPL_MODE_EQ_ = 2,
+    PIPE_REPL_MODE_FIND_ = 3
+};
+
 typedef struct pipe_repl_ctx {
     pipe_repl_stage *stages;
     unsigned nstages;
     int emit;
+    int abort;
     int trim_left;
     int trim_right;
     int trim_leading_done;
     size_t pending_ws;
     size_t out_len;
     char *out_buf;
+    const char *eq_target;
     size_t out_pos;
+    pipe_repl_stage find_stage;
+    size_t find_hit;
 } pipe_repl_ctx;
 
 static int pipe_op_is_repl_chainable_(const mstr_xf_op *op)
@@ -4539,9 +4604,63 @@ static inline int pipe_repl_ring_eq_(const pipe_repl_stage *s)
            memcmp(&s->ring[0], s->fp + first, s->fl - first) == 0;
 }
 
+static void pipe_repl_find_sink_(pipe_repl_ctx *ctx, const char *p, size_t n)
+{
+    pipe_repl_stage *s = &ctx->find_stage;
+    if (n == 0u || ctx->abort) return;
+    if (s->len > 0u) {
+        unsigned old_rem = s->len;
+        while (s->len > 0u && n > 0u) {
+            size_t want = s->fl - (size_t)s->len;
+            size_t take = (n < want) ? n : want;
+            pipe_repl_ring_append_(s, p, take);
+            p += take;
+            n -= take;
+            if ((size_t)s->len < s->fl) return;
+            if (pipe_repl_ring_eq_(s)) {
+                ctx->find_hit = ctx->out_pos;
+                ctx->abort = 1;
+                return;
+            } else {
+                s->head = (s->head + 1u) & (PIPE_REPL_RING_CAP_ - 1u);
+                s->len--;
+                if (s->len == 0u) s->head = 0u;
+                ctx->out_pos++;
+                if (--old_rem == 0u) {
+                    p -= s->len;
+                    n += s->len;
+                    s->head = 0u;
+                    s->len = 0u;
+                    break;
+                }
+            }
+        }
+    }
+    while (n >= s->fl) {
+        size_t hit = (s->fl == 1u) ? simd_find_byte_(p, n, s->f1) : raw_find(p, n, s->fp, s->fl);
+        if (hit == MSTR_NPOS) {
+            size_t safe = n - (s->fl - 1u);
+            if (safe > 0u) {
+                ctx->out_pos += safe;
+                p += safe;
+                n -= safe;
+            }
+            break;
+        }
+        ctx->find_hit = ctx->out_pos + hit;
+        ctx->abort = 1;
+        return;
+    }
+    if (n > 0u) {
+        memcpy(s->ring, p, n);
+        s->head = 0u;
+        s->len = (unsigned)n;
+    }
+}
+
 static void pipe_repl_emit_sink_(pipe_repl_ctx *ctx, const char *p, size_t n)
 {
-    if (n == 0u) return;
+    if (n == 0u || ctx->abort) return;
     if (ctx->trim_left && !ctx->trim_leading_done) {
         size_t i = 0u;
         while (i < n && is_ws_(p[i])) i++;
@@ -4550,7 +4669,7 @@ static void pipe_repl_emit_sink_(pipe_repl_ctx *ctx, const char *p, size_t n)
         p += i;
         n -= i;
     }
-    if (!ctx->emit) {
+    if (ctx->emit == PIPE_REPL_MODE_SIZE_) {
         if (ctx->trim_right) {
             size_t k = n;
             while (k > 0u && is_ws_(p[k - 1u])) k--;
@@ -4563,19 +4682,28 @@ static void pipe_repl_emit_sink_(pipe_repl_ctx *ctx, const char *p, size_t n)
         } else {
             ctx->out_len = add_(ctx->out_len, n);
         }
-    } else {
+    } else if (ctx->emit == PIPE_REPL_MODE_EMIT_) {
         size_t rem = ctx->out_len - ctx->out_pos;
         if (n > rem) n = rem;
         if (n == 0u) return;
         memcpy(ctx->out_buf + ctx->out_pos, p, n);
         ctx->out_pos += n;
+    } else if (ctx->emit == PIPE_REPL_MODE_EQ_) {
+        if (n > ctx->out_len - ctx->out_pos ||
+            memcmp(p, ctx->eq_target + ctx->out_pos, n) != 0) {
+            ctx->abort = 1;
+            return;
+        }
+        ctx->out_pos += n;
+    } else {
+        pipe_repl_find_sink_(ctx, p, n);
     }
 }
 
 static void pipe_repl_push_stage_(pipe_repl_ctx *ctx, unsigned idx, const char *p, size_t n)
 {
     pipe_repl_stage *s;
-    if (n == 0u) return;
+    if (n == 0u || ctx->abort) return;
     if (idx == ctx->nstages) {
         pipe_repl_emit_sink_(ctx, p, n);
         return;
@@ -4660,12 +4788,12 @@ static void pipe_repl_run_pass_tiled_(pipe_repl_ctx *ctx, const char *sp, size_t
         pipe_repl_push_stage_(ctx, 0u, sp, sl);
     } else {
         size_t off;
-        for (off = 0u; off < sl; off += tile_size) {
+        for (off = 0u; off < sl && !ctx->abort; off += tile_size) {
             size_t chunk = (sl - off < tile_size) ? (sl - off) : tile_size;
             pipe_repl_push_stage_(ctx, 0u, sp + off, chunk);
         }
     }
-    for (i = 0u; i < ctx->nstages; i++) {
+    for (i = 0u; i < ctx->nstages && !ctx->abort; i++) {
         pipe_repl_stage *s = &ctx->stages[i];
         if (s->len > 0u) {
             unsigned first = PIPE_REPL_RING_CAP_ - s->head;
@@ -4723,14 +4851,17 @@ static mstr pipe_exec_fused_repl_run_tiled_(mstr cur, const mstr_xf_op *ops, uns
     /* Pass 1: zero-write sizing pass with overflow-checked length accumulation */
     ctx.stages = stages;
     ctx.nstages = count;
-    ctx.emit = 0;
+    ctx.emit = PIPE_REPL_MODE_SIZE_;
+    ctx.abort = 0;
     ctx.trim_left = trim_left;
     ctx.trim_right = trim_right;
     ctx.trim_leading_done = 0;
     ctx.pending_ws = 0u;
     ctx.out_len = 0u;
     ctx.out_buf = 0;
+    ctx.eq_target = 0;
     ctx.out_pos = 0u;
+    ctx.find_hit = MSTR_NPOS;
     pipe_repl_run_pass_tiled_(&ctx, sp, sl, tile_size);
 
     for (i = 0u; i < count; i++) {
@@ -4756,10 +4887,12 @@ static mstr pipe_exec_fused_repl_run_tiled_(mstr cur, const mstr_xf_op *ops, uns
         s->len = 0u;
         s->done = (s->fl == 0u || (s->fl == s->tl && memcmp(s->fp, s->tp, s->fl) == 0));
     }
-    ctx.emit = 1;
+    ctx.emit = PIPE_REPL_MODE_EMIT_;
+    ctx.abort = 0;
     ctx.trim_leading_done = 0;
     ctx.pending_ws = 0u;
     ctx.out_buf = d;
+    ctx.eq_target = 0;
     ctx.out_pos = 0u;
     pipe_repl_run_pass_tiled_(&ctx, sp, sl, tile_size);
     return out;
@@ -4927,6 +5060,331 @@ mstr mstr_pipe_end_(mstr_pipe_t *p)
     pipe_validate_scope_(t, p, "mstr_pipe_end_");
     if (p->nops > 0u) return mstr_pipe_flush_(p);
     return p->v;
+}
+
+static void pipe_repl_init_stages_(pipe_repl_stage *stages, const mstr_xf_op *ops, unsigned count)
+{
+    unsigned i;
+    for (i = 0u; i < count; i++) {
+        const mstr_xf_op *op = &ops[i];
+        pipe_repl_stage *s = &stages[i];
+        s->head = 0u;
+        s->len = 0u;
+        s->changed = 0;
+        if (op->kind == MSTR_XF_REPL1_) {
+            s->f1 = (unsigned char)op->a;
+            s->t1 = (unsigned char)op->b;
+            s->fp = (const char *)&s->f1;
+            s->tp = (const char *)&s->t1;
+            s->fl = 1u;
+            s->tl = 1u;
+            s->all = 1;
+            s->done = (s->f1 == s->t1);
+        } else {
+            s->fp = mstr_ptr(&op->s0);
+            s->tp = mstr_ptr(&op->s1);
+            s->fl = mstr_len(op->s0);
+            s->tl = mstr_len(op->s1);
+            s->f1 = s->fl ? (unsigned char)s->fp[0] : 0u;
+            s->t1 = s->tl ? (unsigned char)s->tp[0] : 0u;
+            s->all = op->a;
+            s->done = (s->fl == 0u || (s->fl == s->tl && memcmp(s->fp, s->tp, s->fl) == 0));
+        }
+    }
+}
+
+static mstr pipe_peel_leading_(mstr cur, const mstr_xf_op *ops, unsigned nops, unsigned *out_idx)
+{
+    unsigned idx = 0u;
+    size_t in_b = 0u, in_e = mstr_len(cur);
+    const char *in_p = mstr_ptr(&cur);
+    while (idx < nops && (ops[idx].kind == MSTR_XF_TRIM_ || ops[idx].kind == MSTR_XF_SLICE_)) {
+        const mstr_xf_op *op = &ops[idx];
+        if (op->kind == MSTR_XF_TRIM_) {
+            size_t tb = 0u, te = 0u;
+            trim_bounds_(in_p + in_b, in_e - in_b, op->a, op->b, &tb, &te);
+            in_e = in_b + te;
+            in_b += tb;
+        } else {
+            size_t clen = in_e - in_b;
+            if (op->u0 > op->u1 || op->u1 > clen) {
+                mstr_fail_(op->file, op->line, "mstr_slice: range out of bounds");
+            }
+            in_e = in_b + op->u1;
+            in_b += op->u0;
+        }
+        idx++;
+    }
+    if (in_b > 0u || in_e < mstr_len(cur)) cur = mstr_sub_(&cur, in_b, in_e - in_b);
+    *out_idx = idx;
+    return cur;
+}
+
+static int pipe_all_fusible_(const mstr_xf_op *ops, unsigned idx, unsigned nops)
+{
+    unsigned k;
+    for (k = idx; k < nops; k++) {
+        if (!pipe_op_is_fusible_(ops[k].kind)) return 0;
+    }
+    return 1;
+}
+
+static int pipe_all_pull_compat_(const mstr_xf_op *ops, unsigned idx, unsigned nops)
+{
+    unsigned k;
+    for (k = idx; k < nops; k++) {
+        if (!pipe_op_is_pull_compat_(ops[k].kind)) return 0;
+    }
+    return 1;
+}
+
+static int pipe_is_repl_tail_(const mstr_xf_op *ops, unsigned idx, unsigned nops,
+                              unsigned *out_repl_end, int *out_tl, int *out_tr)
+{
+    unsigned end = idx;
+    int tl = 0, tr = 0;
+    while (end < nops && pipe_op_is_repl_chainable_(&ops[end])) end++;
+    if (end == idx) return 0;
+    *out_repl_end = end;
+    while (end < nops && ops[end].kind == MSTR_XF_TRIM_) {
+        tl |= ops[end].a;
+        tr |= ops[end].b;
+        end++;
+    }
+    *out_tl = tl;
+    *out_tr = tr;
+    return end == nops && !tr;
+}
+
+static void pipe_rewind_temp_(tstate *t, chunk *bm, size_t boff)
+{
+    chunk *pool = rewind_detach(t, bm, boff);
+    release_list(t, pool);
+}
+
+int mstr_xf_eq(mstr s, const mstr_xf_op *ops, unsigned nops, mstr target)
+{
+    unsigned idx = 0u, repl_end = 0u;
+    int tl = 0, tr = 0;
+    mstr cur;
+    MSTR_VALIDATE_(&s);
+    MSTR_VALIDATE_(&target);
+    if (nops > MSTR_PIPE_MAX_) mstr_fail_(0, 0, "mstr_xf_eq: descriptor count exceeds maximum of 10");
+    if (nops == 0u) return mstr_eq_p(&s, &target);
+
+    cur = pipe_peel_leading_(s, ops, nops, &idx);
+    if (idx == nops) return mstr_eq_p(&cur, &target);
+
+    if (pipe_all_fusible_(ops, idx, nops)) {
+        unsigned char map[256];
+        size_t lo = 0u, hi = 0u, out_len, i;
+        int has_map = 0;
+        const char *base = mstr_ptr(&cur), *tp = mstr_ptr(&target);
+        pipe_fused_analyze_(cur, &ops[idx], nops - idx, &lo, &hi, &has_map, map);
+        out_len = hi - lo;
+        if (out_len != mstr_len(target)) return 0;
+        if (!has_map) return out_len == 0u || memcmp(base + lo, tp, out_len) == 0;
+        for (i = 0u; i < out_len; i++) {
+            if (map[(unsigned char)base[lo + i]] != (unsigned char)tp[i]) return 0;
+        }
+        return 1;
+    }
+
+    if (pipe_all_pull_compat_(ops, idx, nops)) {
+        size_t lens[MSTR_PIPE_MAX_ + 1u];
+        size_t out_len = pipe_pull_compute_lens_(cur, &ops[idx], nops - idx, lens);
+        size_t off;
+        char buf[4096];
+        const char *tp = mstr_ptr(&target);
+        if (out_len != mstr_len(target)) return 0;
+        for (off = 0u; off < out_len; off += sizeof buf) {
+            size_t chunk_n = (out_len - off < sizeof buf) ? (out_len - off) : sizeof buf;
+            pipe_eval_into_buf_(cur, &ops[idx], lens, nops - idx, off, off + chunk_n, buf, 0, 0);
+            if (memcmp(buf, tp + off, chunk_n) != 0) return 0;
+        }
+        return 1;
+    }
+
+    if (pipe_is_repl_tail_(ops, idx, nops, &repl_end, &tl, &tr)) {
+        pipe_repl_stage stages[MSTR_PIPE_MAX_];
+        pipe_repl_ctx ctx;
+        const char *sp = mstr_ptr(&cur);
+        size_t sl = mstr_len(cur);
+        size_t tile_size = (sl > MSTR_TILE_THRESHOLD_) ? (size_t)MSTR_TILE_64K_ : 0u;
+        pipe_repl_init_stages_(stages, &ops[idx], repl_end - idx);
+        memset(&ctx, 0, sizeof ctx);
+        ctx.stages = stages;
+        ctx.nstages = repl_end - idx;
+        ctx.emit = PIPE_REPL_MODE_EQ_;
+        ctx.trim_left = tl;
+        ctx.out_len = mstr_len(target);
+        ctx.eq_target = mstr_ptr(&target);
+        pipe_repl_run_pass_tiled_(&ctx, sp, sl, tile_size);
+        return !ctx.abort && ctx.out_pos == ctx.out_len;
+    }
+
+    {
+        tstate *t = ts_get();
+        mstr_pipe_t tmp = mstr_pipe_begin_(cur);
+        chunk *bm = (chunk *)tmp.chunk;
+        size_t boff = tmp.off;
+        unsigned k;
+        mstr res;
+        int eq;
+        for (k = idx; k < nops; k++) tmp.ops[tmp.nops++] = ops[k];
+        tmp.queued = 1;
+        res = mstr_pipe_flush_(&tmp);
+        eq = mstr_eq_p(&res, &target);
+        pipe_rewind_temp_(t, bm, boff);
+        return eq;
+    }
+}
+
+size_t mstr_xf_find(mstr s, const mstr_xf_op *ops, unsigned nops, mstr needle)
+{
+    unsigned idx = 0u, repl_end = 0u;
+    int tl = 0, tr = 0;
+    mstr cur;
+    size_t nl;
+    const char *np;
+    MSTR_VALIDATE_(&s);
+    MSTR_VALIDATE_(&needle);
+    if (nops > MSTR_PIPE_MAX_) mstr_fail_(0, 0, "mstr_xf_find: descriptor count exceeds maximum of 10");
+    if (nops == 0u) return mstr_find_p(&s, &needle);
+
+    cur = pipe_peel_leading_(s, ops, nops, &idx);
+    if (idx == nops) return mstr_find_p(&cur, &needle);
+
+    nl = mstr_len(needle);
+    np = mstr_ptr(&needle);
+
+    if (pipe_all_fusible_(ops, idx, nops)) {
+        unsigned char map[256];
+        size_t lo = 0u, hi = 0u, out_len;
+        int has_map = 0;
+        const char *base = mstr_ptr(&cur);
+        pipe_fused_analyze_(cur, &ops[idx], nops - idx, &lo, &hi, &has_map, map);
+        out_len = hi - lo;
+        if (nl == 0u) return 0u;
+        if (nl > out_len) return MSTR_NPOS;
+        if (!has_map) {
+            return (nl == 1u) ? simd_find_byte_(base + lo, out_len, (unsigned char)np[0])
+                              : raw_find(base + lo, out_len, np, nl);
+        }
+        if (nl <= 2048u) {
+            char buf[4096];
+            size_t overlap = nl - 1u;
+            size_t step = sizeof buf - overlap;
+            size_t off = overlap;
+            if (overlap > 0u) pipe_copy_mapped_(buf, base + lo, overlap, 1, map);
+            while (off < out_len) {
+                size_t take = (out_len - off < step) ? (out_len - off) : step;
+                size_t hit;
+                pipe_copy_mapped_(buf + overlap, base + lo + off, take, 1, map);
+                hit = (nl == 1u) ? simd_find_byte_(buf, overlap + take, (unsigned char)np[0])
+                                 : raw_find(buf, overlap + take, np, nl);
+                if (hit != MSTR_NPOS) return (off - overlap) + hit;
+                if (overlap > 0u) memmove(buf, buf + take, overlap);
+                off += take;
+            }
+            return MSTR_NPOS;
+        }
+    }
+
+    if (pipe_all_pull_compat_(ops, idx, nops)) {
+        size_t lens[MSTR_PIPE_MAX_ + 1u];
+        size_t out_len = pipe_pull_compute_lens_(cur, &ops[idx], nops - idx, lens);
+        if (nl == 0u) return 0u;
+        if (nl > out_len) return MSTR_NPOS;
+        if (nl <= 2048u) {
+            char buf[4096];
+            size_t overlap = nl - 1u;
+            size_t step = sizeof buf - overlap;
+            size_t off = overlap;
+            if (overlap > 0u) pipe_eval_into_buf_(cur, &ops[idx], lens, nops - idx, 0u, overlap, buf, 0, 0);
+            while (off < out_len) {
+                size_t take = (out_len - off < step) ? (out_len - off) : step;
+                size_t hit;
+                pipe_eval_into_buf_(cur, &ops[idx], lens, nops - idx, off, off + take, buf + overlap, 0, 0);
+                hit = (nl == 1u) ? simd_find_byte_(buf, overlap + take, (unsigned char)np[0])
+                                 : raw_find(buf, overlap + take, np, nl);
+                if (hit != MSTR_NPOS) return (off - overlap) + hit;
+                if (overlap > 0u) memmove(buf, buf + take, overlap);
+                off += take;
+            }
+            return MSTR_NPOS;
+        }
+    }
+
+    if (nl > 0u && nl <= PIPE_REPL_RING_CAP_ &&
+        pipe_is_repl_tail_(ops, idx, nops, &repl_end, &tl, &tr)) {
+        pipe_repl_stage stages[MSTR_PIPE_MAX_];
+        pipe_repl_ctx ctx;
+        const char *sp = mstr_ptr(&cur);
+        size_t sl = mstr_len(cur);
+        size_t tile_size = (sl > MSTR_TILE_THRESHOLD_) ? (size_t)MSTR_TILE_64K_ : 0u;
+        pipe_repl_init_stages_(stages, &ops[idx], repl_end - idx);
+        memset(&ctx, 0, sizeof ctx);
+        ctx.stages = stages;
+        ctx.nstages = repl_end - idx;
+        ctx.emit = PIPE_REPL_MODE_FIND_;
+        ctx.trim_left = tl;
+        ctx.find_hit = MSTR_NPOS;
+        ctx.find_stage.fp = np;
+        ctx.find_stage.fl = nl;
+        ctx.find_stage.f1 = (unsigned char)np[0];
+        ctx.find_stage.all = 0;
+        pipe_repl_run_pass_tiled_(&ctx, sp, sl, tile_size);
+        return ctx.find_hit;
+    }
+
+    {
+        tstate *t = ts_get();
+        mstr_pipe_t tmp = mstr_pipe_begin_(cur);
+        chunk *bm = (chunk *)tmp.chunk;
+        size_t boff = tmp.off;
+        unsigned k;
+        mstr res;
+        size_t pos;
+        for (k = idx; k < nops; k++) tmp.ops[tmp.nops++] = ops[k];
+        tmp.queued = 1;
+        res = mstr_pipe_flush_(&tmp);
+        pos = mstr_find_p(&res, &needle);
+        pipe_rewind_temp_(t, bm, boff);
+        return pos;
+    }
+}
+
+int mstr_pipe_eq(mstr_pipe_t *p, mstr target)
+{
+    tstate *t = ts_get();
+    chunk *bm;
+    size_t boff;
+    int eq;
+    pipe_validate_scope_(t, p, "mstr_pipe_eq");
+    bm = (chunk *)p->chunk;
+    boff = p->off;
+    eq = mstr_xf_eq(p->v, p->ops, p->nops, target);
+    p->nops = 0u;
+    p->queued = 0;
+    pipe_rewind_temp_(t, bm, boff);
+    return eq;
+}
+
+size_t mstr_pipe_find(mstr_pipe_t *p, mstr needle)
+{
+    tstate *t = ts_get();
+    chunk *bm;
+    size_t boff;
+    size_t pos;
+    pipe_validate_scope_(t, p, "mstr_pipe_find");
+    bm = (chunk *)p->chunk;
+    boff = p->off;
+    pos = mstr_xf_find(p->v, p->ops, p->nops, needle);
+    p->nops = 0u;
+    p->queued = 0;
+    pipe_rewind_temp_(t, bm, boff);
+    return pos;
 }
 
 mstr_stats mstr_stats_get_(void) { return ts_get()->stats; }
