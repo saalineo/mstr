@@ -5028,6 +5028,264 @@ int mstr_u8_next_(mstr *ch, mstr *it)
     return 1;
 }
 
+static size_t u8_ascii_prefix_simd_(const char *p, size_t n)
+{
+    size_t i = 0u;
+#if MSTR_SIMD_AVX2
+    while (n - i >= 32u) {
+        __m256i v = _mm256_loadu_si256((const __m256i *)(const void *)(p + i));
+        if (_mm256_movemask_epi8(v) != 0) break;
+        i += 32u;
+    }
+#elif MSTR_SIMD_SSE2
+    while (n - i >= 16u) {
+        __m128i v = _mm_loadu_si128((const __m128i *)(const void *)(p + i));
+        if (_mm_movemask_epi8(v) != 0) break;
+        i += 16u;
+    }
+#elif MSTR_SIMD_NEON
+    while (n - i >= 16u) {
+        uint8x16_t v = vld1q_u8((const uint8_t *)(p + i));
+        if (vmaxvq_u8(v) >= 0x80u) break;
+        i += 16u;
+    }
+#endif
+    while (n - i >= 8u) {
+        if ((swar_load64_(p + i) & 0x8080808080808080ull) != 0u) break;
+        i += 8u;
+    }
+    while (i < n && (unsigned char)p[i] < 0x80u) i++;
+    return i;
+}
+
+static void u8_widen_ascii_(const char *p, uint16_t *d, size_t n)
+{
+    size_t i = 0u;
+#if MSTR_SIMD_AVX2
+    while (n - i >= 16u) {
+        __m128i v = _mm_loadu_si128((const __m128i *)(const void *)(p + i));
+        __m256i w = _mm256_cvtepu8_epi16(v);
+        _mm256_storeu_si256((__m256i *)(void *)(d + i), w);
+        i += 16u;
+    }
+#elif MSTR_SIMD_SSE2
+    {
+        __m128i zero = _mm_setzero_si128();
+        while (n - i >= 16u) {
+            __m128i v = _mm_loadu_si128((const __m128i *)(const void *)(p + i));
+            _mm_storeu_si128((__m128i *)(void *)(d + i), _mm_unpacklo_epi8(v, zero));
+            _mm_storeu_si128((__m128i *)(void *)(d + i + 8u), _mm_unpackhi_epi8(v, zero));
+            i += 16u;
+        }
+    }
+#elif MSTR_SIMD_NEON
+    while (n - i >= 16u) {
+        uint8x16_t v = vld1q_u8((const uint8_t *)(p + i));
+        vst1q_u16(d + i, vmovl_u8(vget_low_u8(v)));
+        vst1q_u16(d + i + 8u, vmovl_u8(vget_high_u8(v)));
+        i += 16u;
+    }
+#endif
+    for (; i < n; i++) d[i] = (uint16_t)(unsigned char)p[i];
+}
+
+static size_t u16_ascii_prefix_len_(const uint16_t *p, size_t n)
+{
+    size_t i = 0u;
+#if MSTR_SIMD_AVX2
+    {
+        __m256i hi = _mm256_set1_epi16((short)0xFF80);
+        while (n - i >= 16u) {
+            __m256i v = _mm256_loadu_si256((const __m256i *)(const void *)(p + i));
+            if (!_mm256_testz_si256(v, hi)) break;
+            i += 16u;
+        }
+    }
+#elif MSTR_SIMD_SSE2
+    {
+        __m128i hi = _mm_set1_epi16((short)0xFF80);
+        __m128i zero = _mm_setzero_si128();
+        while (n - i >= 8u) {
+            __m128i v = _mm_loadu_si128((const __m128i *)(const void *)(p + i));
+            if (_mm_movemask_epi8(_mm_cmpeq_epi16(_mm_and_si128(v, hi), zero)) != 0xFFFF) break;
+            i += 8u;
+        }
+    }
+#elif MSTR_SIMD_NEON
+    while (n - i >= 8u) {
+        uint16x8_t v = vld1q_u16(p + i);
+        if (vmaxvq_u16(v) >= 0x80u) break;
+        i += 8u;
+    }
+#endif
+    while (i < n && p[i] < 0x80u) i++;
+    return i;
+}
+
+static void u16_narrow_ascii_(const uint16_t *p, char *d, size_t n)
+{
+    size_t i = 0u;
+#if MSTR_SIMD_AVX2
+    while (n - i >= 16u) {
+        __m256i v = _mm256_loadu_si256((const __m256i *)(const void *)(p + i));
+        __m256i pk = _mm256_packus_epi16(v, v);
+        __m256i perm = _mm256_permute4x64_epi64(pk, 0xD8);
+        _mm_storeu_si128((__m128i *)(void *)(d + i), _mm256_castsi256_si128(perm));
+        i += 16u;
+    }
+#elif MSTR_SIMD_SSE2
+    while (n - i >= 8u) {
+        __m128i v = _mm_loadu_si128((const __m128i *)(const void *)(p + i));
+        __m128i pk = _mm_packus_epi16(v, v);
+        _mm_storel_epi64((__m128i *)(void *)(d + i), pk);
+        i += 8u;
+    }
+#elif MSTR_SIMD_NEON
+    while (n - i >= 8u) {
+        uint16x8_t v = vld1q_u16(p + i);
+        vst1_u8((uint8_t *)(d + i), vqmovn_u16(v));
+        i += 8u;
+    }
+#endif
+    for (; i < n; i++) d[i] = (char)(unsigned char)p[i];
+}
+
+uint16_t *mstr_u8_to_utf16(mstr s, size_t *out_len)
+{
+    const char *p = mstr_ptr(&s);
+    size_t n = mstr_len_p_(&s);
+    size_t ascii, u16_len, pos, adv;
+    uint16_t *out, *d;
+    int ok;
+
+    if (n == 0u) {
+        out = (uint16_t *)mstr_scope_alloc(sizeof(uint16_t));
+        out[0] = 0u;
+        if (out_len) *out_len = 0u;
+        return out;
+    }
+
+    ascii = u8_ascii_prefix_simd_(p, n);
+    if (ascii == n) {
+        out = (uint16_t *)mstr_scope_alloc(mul_(add_(n, 1u), sizeof(uint16_t)));
+        u8_widen_ascii_(p, out, n);
+        out[n] = 0u;
+        if (out_len) *out_len = n;
+        return out;
+    }
+
+    u16_len = ascii;
+    pos = ascii;
+    while (pos < n) {
+        if ((unsigned char)p[pos] < 0x80u) {
+            u16_len++;
+            pos++;
+        } else {
+            uint32_t cp = mstr_u8_decode(p + pos, n - pos, &adv, &ok);
+            u16_len += (cp > 0xFFFFu) ? 2u : 1u;
+            pos += adv;
+        }
+    }
+
+    out = (uint16_t *)mstr_scope_alloc(mul_(add_(u16_len, 1u), sizeof(uint16_t)));
+    if (ascii > 0u) u8_widen_ascii_(p, out, ascii);
+    d = out + ascii;
+    pos = ascii;
+    while (pos < n) {
+        if ((unsigned char)p[pos] < 0x80u) {
+            *d++ = (uint16_t)(unsigned char)p[pos++];
+        } else {
+            uint32_t cp = mstr_u8_decode(p + pos, n - pos, &adv, &ok);
+            if (cp <= 0xFFFFu) {
+                *d++ = (uint16_t)cp;
+            } else {
+                uint32_t v = cp - 0x10000u;
+                *d++ = (uint16_t)(0xD800u | (v >> 10u));
+                *d++ = (uint16_t)(0xDC00u | (v & 0x3FFu));
+            }
+            pos += adv;
+        }
+    }
+    *d = 0u;
+    if (out_len) *out_len = u16_len;
+    return out;
+}
+
+mstr mstr_from_utf16(const uint16_t *p, size_t len)
+{
+    size_t ascii, u8_len, i;
+    mstr out;
+    char *d;
+
+#ifdef MSTR_CHECKED
+    if (!p && len > 0u) mstr_fail_(0, 0, "mstr_from_utf16: null pointer");
+#endif
+    if (len == 0u) return mstr_empty();
+
+    ascii = u16_ascii_prefix_len_(p, len);
+    if (ascii == len) {
+        d = new_(len, &out);
+        u16_narrow_ascii_(p, d, len);
+        return out;
+    }
+
+    u8_len = ascii;
+    i = ascii;
+    while (i < len) {
+        uint16_t u = p[i];
+        if (u < 0x80u) {
+            u8_len = add_(u8_len, 1u);
+            i++;
+        } else if (u < 0x800u) {
+            u8_len = add_(u8_len, 2u);
+            i++;
+        } else if (u < 0xD800u || u > 0xDFFFu) {
+            u8_len = add_(u8_len, 3u);
+            i++;
+        } else if (u <= 0xDBFFu && i + 1u < len && p[i + 1u] >= 0xDC00u && p[i + 1u] <= 0xDFFFu) {
+            u8_len = add_(u8_len, 4u);
+            i += 2u;
+        } else {
+            u8_len = add_(u8_len, 3u);
+            i++;
+        }
+    }
+
+    d = new_(u8_len, &out);
+    if (ascii > 0u) u16_narrow_ascii_(p, d, ascii);
+    d += ascii;
+    i = ascii;
+    while (i < len) {
+        uint16_t u = p[i];
+        if (u < 0x80u) {
+            *d++ = (char)(unsigned char)u;
+            i++;
+        } else if (u < 0x800u) {
+            *d++ = (char)(0xC0u | (u >> 6u));
+            *d++ = (char)(0x80u | (u & 0x3Fu));
+            i++;
+        } else if (u < 0xD800u || u > 0xDFFFu) {
+            *d++ = (char)(0xE0u | (u >> 12u));
+            *d++ = (char)(0x80u | ((u >> 6u) & 0x3Fu));
+            *d++ = (char)(0x80u | (u & 0x3Fu));
+            i++;
+        } else if (u <= 0xDBFFu && i + 1u < len && p[i + 1u] >= 0xDC00u && p[i + 1u] <= 0xDFFFu) {
+            uint32_t cp = 0x10000u + ((((uint32_t)u - 0xD800u) << 10u) | ((uint32_t)p[i + 1u] - 0xDC00u));
+            *d++ = (char)(0xF0u | (cp >> 18u));
+            *d++ = (char)(0x80u | ((cp >> 12u) & 0x3Fu));
+            *d++ = (char)(0x80u | ((cp >> 6u) & 0x3Fu));
+            *d++ = (char)(0x80u | (cp & 0x3Fu));
+            i += 2u;
+        } else {
+            *d++ = (char)0xEF;
+            *d++ = (char)0xBF;
+            *d++ = (char)0xBD;
+            i++;
+        }
+    }
+    return out;
+}
+
 /* Fused pipeline: results slide down over their dead inputs */
 
 /* Is p inside arena bytes allocated after the bookmark (b, off)? */

@@ -2008,6 +2008,73 @@ static void test_u8_sanitize(void)
     }
 }
 
+static void test_utf16_interop(void)
+{
+    /* 1. Empty input */
+    mstr_scope {
+        size_t u16_len = 99u;
+        uint16_t *u16 = mstr_u8_to_utf16(mstr_empty(), &u16_len);
+        size_t before = mstr_debug_arena_used_();
+        mstr back = mstr_from_utf16(u16, 0u);
+        CHECK(u16_len == 0u && u16[0] == 0u);
+        CHECK(mstr_is_empty(back) && mstr_debug_arena_used_() == before);
+    }
+
+    /* 2. ASCII fast path across lengths 0..130 and unaligned offsets */
+    mstr_scope {
+        char buf[160];
+        size_t len, off;
+        for (off = 0u; off < 16u; off++) {
+            for (len = 0u; len <= 130u; len += (len < 32u ? 1u : 17u)) {
+                size_t i, u16_len = 0u;
+                for (i = 0u; i < len; i++) buf[off + i] = (char)(' ' + (i % 95u));
+                mstr s = mstr_from_n(buf + off, len);
+                uint16_t *u16 = mstr_u8_to_utf16(s, &u16_len);
+                mstr rt = mstr_from_utf16(u16, u16_len);
+                CHECK(u16_len == len && u16[u16_len] == 0u);
+                CHECK(mstr_eq(rt, s));
+            }
+        }
+    }
+
+    /* 3. BMP + Surrogate pairs + Mixed ASCII/BMP/Surrogate round-trip */
+    mstr_scope {
+        mstr mix = mstr_repeat(S("A\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80\xF4\x8F\xBF\xBF"), 12u);
+        size_t u16_len = 0u;
+        uint16_t *u16 = mstr_u8_to_utf16(mix, &u16_len);
+        mstr rt = mstr_from_utf16(u16, u16_len);
+        CHECK(u16_len == 12u * 7u); /* 1 + 1 + 1 + 2 + 2 = 7 uint16_t per repeat */
+        CHECK(u16[u16_len] == 0u);
+        CHECK(u16[3] == 0xD83Du && u16[4] == 0xDE00u); /* U+1F600 */
+        CHECK(u16[5] == 0xDBFFu && u16[6] == 0xDFFFu); /* U+10FFFF */
+        CHECK(mstr_eq(rt, mix));
+    }
+
+    /* 4. Invalid UTF-8 -> U+FFFD (0xFFFD), matching mstr_u8_sanitize */
+    mstr_scope {
+        mstr bad = mstr_from_n("hi\xFF\xE2\x82Z\xC0\xAF", 8u);
+        size_t u16_len = 0u;
+        uint16_t *u16 = mstr_u8_to_utf16(bad, &u16_len);
+        mstr rt = mstr_from_utf16(u16, u16_len);
+        CHECK(u16_len == mstr_u8_count(bad));
+        CHECK(mstr_eq(rt, mstr_u8_sanitize(bad)));
+    }
+
+    /* 5. Invalid surrogate sequences in mstr_from_utf16 */
+    mstr_scope {
+        static const uint16_t s1[1] = { 0xD800u };
+        static const uint16_t s2[2] = { 0xDBFFu, 'A' };
+        static const uint16_t s3[2] = { 'B', 0xDC00u };
+        static const uint16_t s4[2] = { 0xDC00u, 0xD800u };
+        static const uint16_t s5[3] = { 0xD800u, 0xD83Du, 0xDE00u };
+        CHECK(mstr_eq(mstr_from_utf16(s1, 1u), S("\xEF\xBF\xBD")));
+        CHECK(mstr_eq(mstr_from_utf16(s2, 2u), S("\xEF\xBF\xBD" "A")));
+        CHECK(mstr_eq(mstr_from_utf16(s3, 2u), S("B\xEF\xBF\xBD")));
+        CHECK(mstr_eq(mstr_from_utf16(s4, 2u), S("\xEF\xBF\xBD\xEF\xBF\xBD")));
+        CHECK(mstr_eq(mstr_from_utf16(s5, 3u), S("\xEF\xBF\xBD\xF0\x9F\x98\x80")));
+    }
+}
+
 int main(void)
 {
     test_bit_helpers();
@@ -2032,6 +2099,7 @@ int main(void)
     test_csv_and_quoted();
     test_delim_index();
     test_u8_sanitize();
+    test_utf16_interop();
     printf("simd_enabled=%d little_endian=%d: %d checks, %d failed\n",
            mstr_test_simd_enabled_(), mstr_test_little_endian_(), g_run, g_fail);
     return g_fail != 0;

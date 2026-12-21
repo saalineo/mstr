@@ -572,6 +572,19 @@ int mstr_u8_next_(mstr *ch, mstr *it);
     for (mstr ch = mstr_empty(), mstr_it_[3] = {(s), mstr_empty(), mstr_empty()}; \
          mstr_u8_next_(&ch, mstr_it_);)
 
+/* UTF-16 interoperability (native-endian uint16_t; avoids platform-dependent wchar_t).
+ * - mstr_u8_to_utf16(s, &out_len): transcodes UTF-8 `s` to a NUL-terminated
+ *   (0x0000) uint16_t array allocated in the current `mstr_scope` via
+ *   `mstr_scope_alloc`. Sets `*out_len` (if non-NULL) to the number of uint16_t
+ *   code units excluding the trailing NUL. Ill-formed UTF-8 subparts decode as
+ *   U+FFFD (0xFFFD); supplementary code points (> U+FFFF) encode as surrogate pairs.
+ * - mstr_from_utf16(p, len): transcodes `len` uint16_t code units to UTF-8
+ *   (SSO if <= 22 UTF-8 bytes, else REGION in the current `mstr_scope`; empty
+ *   input returns mstr_empty() with 0 allocations). Unpaired high/low surrogates
+ *   are replaced with U+FFFD (0xEF 0xBF 0xBD). */
+uint16_t *mstr_u8_to_utf16(mstr s, size_t *out_len);
+mstr mstr_from_utf16(const uint16_t *p, size_t len);
+
 /* fused pipeline 
  * MSTR_PIPE(x, f1, f2, f3(args)) == f3(f2(f1(x)), args) byte for byte, but each
  * step's result is slid down over its dead input inside the arena
