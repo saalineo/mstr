@@ -267,6 +267,12 @@ size_t mstr_find(mstr hay, mstr needle);  /* MSTR_NPOS if absent */
 size_t mstr_find_p(const mstr *hay, const mstr *needle);
 size_t mstr_rfind(mstr hay, mstr needle); /* MSTR_NPOS if absent */
 int mstr_contains(mstr hay, mstr needle);
+uint64_t mstr_fp64(mstr s);
+uint64_t mstr_fp64_p(const mstr *s);
+static inline int mstr_fp64_may_contain(uint64_t hay_fp, uint64_t needle_fp)
+{
+    return (hay_fp & needle_fp) == needle_fp;
+}
 int mstr_starts_with(mstr s, mstr prefix);
 int mstr_ends_with(mstr s, mstr suffix);
 

@@ -1819,6 +1819,53 @@ size_t mstr_find(mstr hay, mstr needle)
     return mstr_find_p(&hay, &needle);
 }
 
+/* Static frequency-balanced 64-bin byte map (each bin 0..63 holds exactly 4 of 256 byte values). */
+static const unsigned char fp64_bin_[256] = {
+    32u,  0u,  0u,  0u,  1u,  1u,  1u,  2u,  2u, 22u, 21u,  2u,  3u, 33u,  3u,  3u,
+     4u,  4u,  4u,  5u,  5u,  5u,  6u,  6u,  6u,  7u,  7u,  7u,  8u,  8u,  8u,  9u,
+     0u, 41u, 54u, 43u, 38u, 37u, 36u, 55u, 53u, 52u, 44u, 45u, 28u, 30u, 27u, 31u,
+    23u, 24u, 25u, 26u, 63u, 62u, 61u, 60u, 59u, 58u, 57u, 39u, 47u, 56u, 46u, 40u,
+    42u, 32u, 33u, 34u, 35u, 36u, 37u, 38u, 39u, 40u, 41u, 42u, 43u, 44u, 45u, 46u,
+    47u, 48u, 49u, 50u, 51u, 52u, 53u, 54u, 55u, 56u, 57u, 51u, 35u, 50u, 34u, 29u,
+     9u,  3u, 20u, 12u, 10u,  1u, 16u, 17u,  8u,  5u, 61u, 59u, 11u, 14u,  6u,  4u,
+    19u, 62u,  9u,  7u,  2u, 13u, 58u, 15u, 60u, 18u, 63u, 49u,  9u, 48u, 10u, 10u,
+    10u, 11u, 11u, 11u, 12u, 12u, 12u, 13u, 13u, 13u, 14u, 14u, 14u, 15u, 15u, 15u,
+    16u, 16u, 16u, 17u, 17u, 17u, 18u, 18u, 18u, 19u, 19u, 19u, 20u, 20u, 20u, 21u,
+    21u, 21u, 22u, 22u, 22u, 23u, 23u, 23u, 24u, 24u, 24u, 25u, 25u, 25u, 26u, 26u,
+    26u, 27u, 27u, 27u, 28u, 28u, 28u, 29u, 29u, 29u, 30u, 30u, 30u, 31u, 31u, 31u,
+    32u, 32u, 33u, 33u, 34u, 34u, 35u, 35u, 36u, 36u, 37u, 37u, 38u, 38u, 39u, 39u,
+    40u, 40u, 41u, 41u, 42u, 42u, 43u, 43u, 44u, 44u, 45u, 45u, 46u, 46u, 47u, 47u,
+    48u, 48u, 49u, 49u, 50u, 50u, 51u, 51u, 52u, 52u, 53u, 53u, 54u, 54u, 55u, 55u,
+    56u, 56u, 57u, 57u, 58u, 58u, 59u, 59u, 60u, 60u, 61u, 61u, 62u, 62u, 63u, 63u
+};
+
+uint64_t mstr_fp64_p(const mstr *s)
+{
+    size_t n, i = 0u;
+    const unsigned char *p;
+    uint64_t fp0 = 0u, fp1 = 0u, fp2 = 0u, fp3 = 0u;
+#ifdef MSTR_CHECKED
+    if (!s) mstr_fail_(0, 0, "mstr_fp64_p: null pointer");
+#endif
+    n = mstr_len_p_(s);
+    p = (const unsigned char *)mstr_ptr(s);
+    for (; i + 4u <= n; i += 4u) {
+        fp0 |= UINT64_C(1) << fp64_bin_[p[i]];
+        fp1 |= UINT64_C(1) << fp64_bin_[p[i + 1u]];
+        fp2 |= UINT64_C(1) << fp64_bin_[p[i + 2u]];
+        fp3 |= UINT64_C(1) << fp64_bin_[p[i + 3u]];
+    }
+    for (; i < n; i++) {
+        fp0 |= UINT64_C(1) << fp64_bin_[p[i]];
+    }
+    return fp0 | fp1 | fp2 | fp3;
+}
+
+uint64_t mstr_fp64(mstr s)
+{
+    return mstr_fp64_p(&s);
+}
+
 static size_t raw_rfind_scalar_(const char *h, size_t hl, const char *n, size_t nl)
 {
     size_t i;

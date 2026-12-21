@@ -1151,6 +1151,98 @@ static void test_pipe_eq_and_find(void)
     }
 }
 
+static void test_fp64(void)
+{
+    int bin_counts[64];
+    unsigned b;
+    uint64_t all_bits = 0u, hi_bits = 0u;
+    const char *hi_ascii = " etaoinshrdlcumwfgypb\n\t0123.,_-/";
+    size_t i;
+
+    memset(bin_counts, 0, sizeof bin_counts);
+
+    /* 1. All 256 byte values: each maps to 1 bit; each of 64 bins has exactly 4 bytes */
+    for (b = 0u; b < 256u; b++) {
+        char ch = (char)(unsigned char)b;
+        mstr s = mstr_from_n(&ch, 1u);
+        uint64_t fp = mstr_fp64(s);
+        unsigned bit = 0u;
+        CHECK(fp != 0u && (fp & (fp - 1u)) == 0u);
+        CHECK(fp == mstr_fp64_p(&s));
+        while (((fp >> bit) & 1u) == 0u) bit++;
+        bin_counts[bit]++;
+        all_bits |= fp;
+    }
+    CHECK(all_bits == ~UINT64_C(0));
+    for (b = 0u; b < 64u; b++) CHECK(bin_counts[b] == 4);
+
+    /* 2. Top 32 frequent ASCII bytes have 0 collisions among themselves */
+    for (i = 0u; i < 32u; i++) {
+        mstr s = mstr_from_n(&hi_ascii[i], 1u);
+        hi_bits |= mstr_fp64(s);
+    }
+    {
+        unsigned pop = 0u;
+        uint64_t x = hi_bits;
+        while (x) { pop += (unsigned)(x & 1u); x >>= 1; }
+        CHECK(pop == 32u);
+    }
+
+    /* 3. Embedded NUL bytes */
+    mstr_scope {
+        mstr with_nul = BYTES("abc\0def");
+        mstr no_nul = S("abcdef");
+        mstr nul_sub = BYTES("\0d");
+        mstr nul_only = BYTES("\0");
+        uint64_t fp_wn = mstr_fp64(with_nul);
+        uint64_t fp_nn = mstr_fp64(no_nul);
+        CHECK(fp_wn != fp_nn);
+        CHECK(mstr_fp64_may_contain(fp_wn, mstr_fp64(nul_sub)) == 1);
+        CHECK(mstr_fp64_may_contain(fp_nn, mstr_fp64(nul_only)) == 0);
+        CHECK(mstr_fp64_may_contain(fp_wn, mstr_fp64(mstr_empty())) == 1);
+        CHECK(mstr_fp64_may_contain(mstr_fp64(mstr_empty()), mstr_fp64(mstr_empty())) == 1);
+    }
+
+    /* 4. Fingerprint collisions: bytes in the same bin collide as expected; disjoint bins reject */
+    {
+        char a = 'A', z = '\0';
+        uint64_t fp_a = mstr_fp64(mstr_from_n(&a, 1u));
+        uint64_t fp_z = mstr_fp64(mstr_from_n(&z, 1u));
+        CHECK(fp_a == fp_z); /* deliberate bin-32 collision */
+        CHECK(mstr_fp64_may_contain(fp_a, fp_z) == 1);
+        CHECK(mstr_fp64_may_contain(mstr_fp64(S("hello")), mstr_fp64(S("world"))) == 0);
+    }
+
+    /* 5. Zero false negatives across 2000 random (hay, needle) pairs including embedded NULs */
+    {
+        static char hbuf[256];
+        static char nbuf[32];
+        int it;
+        for (it = 0; it < 2000; it++) mstr_scope {
+            size_t hl = (size_t)(rnd() % sizeof hbuf);
+            size_t nl = (size_t)(rnd() % sizeof nbuf);
+            mstr hay, needle;
+            uint64_t hfp, nfp;
+            for (i = 0u; i < hl; i++) hbuf[i] = (char)(unsigned char)(rnd() & 0xFFu);
+            hay = mstr_from_n(hbuf, hl);
+            if (hl > 0u && (rnd() % 2u == 0u)) {
+                size_t start = (size_t)rnd() % hl;
+                size_t take = hl - start;
+                if (take > nl) take = nl;
+                needle = mstr_slice(hay, start, start + take);
+            } else {
+                for (i = 0u; i < nl; i++) nbuf[i] = (char)(unsigned char)(rnd() & 0xFFu);
+                needle = mstr_from_n(nbuf, nl);
+            }
+            hfp = mstr_fp64(hay);
+            nfp = mstr_fp64(needle);
+            if (mstr_find(hay, needle) != MSTR_NPOS) {
+                CHECK(mstr_fp64_may_contain(hfp, nfp) == 1);
+            }
+        }
+    }
+}
+
 int main(void)
 {
 #ifdef _WIN32
@@ -1177,6 +1269,7 @@ int main(void)
     test_pipe_lut_fusion();
     test_pipe_chained_replace();
     test_pipe_eq_and_find();
+    test_fp64();
     printf("%d checks, %d failed\n", g_run, g_fail);
     return g_fail != 0;
 }
