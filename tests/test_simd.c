@@ -56,6 +56,9 @@ extern mstr mstr_test_trim_case_replace_1b_scalar_(mstr s, mstr_ascii_case mode,
 extern void mstr_test_u8_tiled_(const char *p, size_t len, size_t tile_size, int *out_valid, size_t *out_count);
 extern mstr mstr_test_pipe_repl_tiled_(mstr s, const mstr *froms, const mstr *tos, const int *alls,
                                         unsigned count, int trim_left, int trim_right, size_t tile_size);
+extern int mstr_test_cset_mode_(mstr chars);
+extern size_t mstr_test_find_any_scalar_(mstr hay, mstr chars);
+extern mstr mstr_test_trim_chars_scalar_(mstr s, mstr chars);
 
 static int g_run, g_fail;
 
@@ -1630,6 +1633,99 @@ static void test_split_annotations_tiling_boundaries(void)
     }
 }
 
+static void test_cset_simd(void)
+{
+    unsigned char all256[256];
+    size_t i;
+    for (i = 0u; i < 256u; i++) all256[i] = (unsigned char)i;
+
+    /* 1. Mode selection: empty(0), single(1), LUT1(2), LUT2(3), BMP(4) */
+    CHECK(mstr_test_cset_mode_(S("")) == 0);
+    CHECK(mstr_test_cset_mode_(S("aaa")) == 1);
+    CHECK(mstr_test_cset_mode_(S("<>\"'&")) == 2);       /* HTML delims: distinct low nibbles -> LUT1 */
+    CHECK(mstr_test_cset_mode_(S("{}[]:,\"\\")) == 3);   /* JSON delims: colliding low nibbles, <=8 -> LUT2 */
+    CHECK(mstr_test_cset_mode_(S("abcdefghijkA")) == 4); /* >8 with collision ('a'/'A') -> BMP */
+
+    /* 2. Empty character sets */
+    mstr_scope {
+        size_t n = 0u;
+        mstr s = S("hello, world!");
+        mstr *parts = mstr_split_any(s, S(""), &n);
+        CHECK(mstr_find_any(s, S("")) == MSTR_NPOS);
+        CHECK(mstr_find_any(S(""), S("abc")) == MSTR_NPOS);
+        CHECK(mstr_eq(mstr_trim_chars(s, S("")), s));
+        CHECK(n == 1u && mstr_eq(parts[0], s));
+    }
+
+    /* 3. Duplicate delimiters */
+    mstr_scope {
+        size_t n = 0u;
+        mstr s = S("..--..core--..--");
+        mstr *parts = mstr_split_any(S("a,,;;b,;c"), S(",,,,;;;;"), &n);
+        CHECK(n == 7u);
+        CHECK(mstr_eq(parts[0], S("a")) && mstr_eq(parts[1], S("")) &&
+              mstr_eq(parts[2], S("")) && mstr_eq(parts[3], S("")) &&
+              mstr_eq(parts[4], S("b")) && mstr_eq(parts[5], S("")) &&
+              mstr_eq(parts[6], S("c")));
+        CHECK(mstr_eq(mstr_trim_chars(s, S(".-.-.-")), S("core")));
+        CHECK(mstr_find_any(S("abcdefg"), S("eeeee")) == 4u);
+    }
+
+    /* 4. All 256 byte values against LUT1 (HTML), LUT2 (JSON), NUL-containing, and full 256B set */
+    mstr_scope {
+        mstr sets[5];
+        size_t si;
+        sets[0] = S("<>\"'&");            /* LUT1 */
+        sets[1] = S("{}[]:,\"\\");        /* LUT2 */
+        sets[2] = mstr_from_n("\x00\x01\x80\xFF", 4u); /* LUT1 with NUL and high bytes */
+        sets[3] = mstr_from_n("\x00\x10\x20\x30", 4u); /* LUT2 with NUL (all low nibble 0) */
+        sets[4] = mstr_from_n((const char *)all256, 256u); /* BMP (all 256 bytes) */
+
+        for (si = 0u; si < 5u; si++) {
+            mstr cs = sets[si];
+            size_t off;
+            /* Check every single byte 0..255 in a 130-byte buffer at multiple offsets */
+            for (off = 0u; off < 16u; off++) {
+                char buf[280];
+                size_t pos;
+                /* First test a 256-byte buffer containing all 256 byte values */
+                memcpy(buf, all256, 256u);
+                mstr hay_all = mstr_from_n(buf, 256u);
+                CHECK(mstr_find_any(hay_all, cs) == mstr_test_find_any_scalar_(hay_all, cs));
+                CHECK(mstr_eq(mstr_trim_chars(hay_all, cs), mstr_test_trim_chars_scalar_(hay_all, cs)));
+
+                /* Test unpadded view slice across every byte value 0..255 */
+                for (pos = 0u; pos < 256u; pos += 17u) {
+                    mstr single = mstr_from_n((const char *)&all256[pos], 1u);
+                    memset(buf, (char)all256[pos], 96u);
+                    mstr rep = mstr_from_n(buf + off, 64u);
+                    CHECK(mstr_find_any(rep, cs) == mstr_test_find_any_scalar_(rep, cs));
+                    CHECK(mstr_eq(mstr_trim_chars(rep, cs), mstr_test_trim_chars_scalar_(rep, cs)));
+                    CHECK(mstr_find_any(single, cs) == mstr_test_find_any_scalar_(single, cs));
+                }
+            }
+
+            /* Differential split_any vs scalar reference */
+            {
+                char sbuf[160];
+                size_t ntok = 0u, idx = 0u;
+                mstr *toks;
+                mstr s;
+                for (i = 0u; i < sizeof sbuf; i++) sbuf[i] = (char)all256[(i * 7u) & 0xFFu];
+                s = mstr_from_n(sbuf, sizeof sbuf);
+                toks = mstr_split_any(s, cs, &ntok);
+                for (i = 0u; i < ntok; i++) {
+                    size_t tl = mstr_len(toks[i]);
+                    if (tl > 0u) CHECK(mstr_find_any(toks[i], cs) == MSTR_NPOS);
+                    CHECK(memcmp(mstr_ptr(&toks[i]), sbuf + idx, tl) == 0);
+                    idx += tl + 1u;
+                }
+                CHECK(idx == sizeof sbuf + 1u);
+            }
+        }
+    }
+}
+
 int main(void)
 {
     test_bit_helpers();
@@ -1650,6 +1746,7 @@ int main(void)
     test_multibyte_replace_and_overlap_tile_boundaries();
     test_utf8_crossing_block_boundaries();
     test_split_annotations_tiling_boundaries();
+    test_cset_simd();
     printf("simd_enabled=%d little_endian=%d: %d checks, %d failed\n",
            mstr_test_simd_enabled_(), mstr_test_little_endian_(), g_run, g_fail);
     return g_fail != 0;

@@ -267,6 +267,7 @@ size_t mstr_find(mstr hay, mstr needle);  /* MSTR_NPOS if absent */
 size_t mstr_find_p(const mstr *hay, const mstr *needle);
 size_t mstr_rfind(mstr hay, mstr needle); /* MSTR_NPOS if absent */
 int mstr_contains(mstr hay, mstr needle);
+size_t mstr_find_any(mstr hay, mstr chars); /* MSTR_NPOS if none or chars empty */
 uint64_t mstr_fp64(mstr s);
 uint64_t mstr_fp64_p(const mstr *s);
 static inline int mstr_fp64_may_contain(uint64_t hay_fp, uint64_t needle_fp)
@@ -289,6 +290,7 @@ mstr mstr_slice_(mstr s, size_t begin, size_t end, const char *file, int line);
 mstr mstr_trim(mstr s);  /* ASCII whitespace " \t\n\v\f\r" */
 mstr mstr_ltrim(mstr s);
 mstr mstr_rtrim(mstr s);
+mstr mstr_trim_chars(mstr s, mstr chars); /* trims leading/trailing bytes in `chars` */
 
 /* Zero-copy sub-range helper (no bounds check; precondition off+n <= len). */
 mstr mstr_sub_(const mstr *s, size_t off, size_t n);
@@ -435,6 +437,7 @@ static inline mstr mstr_lines_mode_(void)
 
 /* Array of tokens (VIEW/SSO values) allocated in the CURRENT scope. */
 mstr *mstr_split(mstr s, mstr delim, size_t *count);
+mstr *mstr_split_any(mstr s, mstr delims, size_t *count);
 
 /* C interop 
  * SSO -> inline buffer (valid as long as *s); REGION/STATIC -> ptr; VIEW -> ptr

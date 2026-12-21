@@ -2692,6 +2692,441 @@ mstr *mstr_split(mstr s, mstr delim, size_t *count)
     return out;
 }
 
+enum {
+    CSET_EMPTY_ = 0,
+    CSET_ONE_ = 1,
+    CSET_LUT1_ = 2,
+    CSET_LUT2_ = 3,
+    CSET_BMP_ = 4
+};
+
+typedef struct cset_plan_ {
+    int mode;
+    unsigned char ch1;
+    uint8_t lut1[16];
+    uint8_t lo_lut[16];
+    uint8_t hi_lut[16];
+    uint8_t bmp[32];
+} cset_plan_;
+
+static void cset_init_(cset_plan_ *plan, const unsigned char *cs, size_t cl)
+{
+    size_t i, distinct = 0u;
+    unsigned char uniq[8];
+    unsigned char last_ch = 0u;
+    unsigned lo_seen = 0u;
+    int lo_coll = 0;
+
+    memset(plan->bmp, 0, sizeof plan->bmp);
+    if (cl == 0u) {
+        plan->mode = CSET_EMPTY_;
+        return;
+    }
+
+    for (i = 0u; i < cl; i++) {
+        unsigned char c = cs[i];
+        uint8_t bit = (uint8_t)(1u << (c & 7u));
+        if ((plan->bmp[c >> 3] & bit) == 0u) {
+            unsigned ln = (unsigned)(c & 0x0Fu);
+            plan->bmp[c >> 3] |= bit;
+            if (distinct < 8u) uniq[distinct] = c;
+            distinct++;
+            last_ch = c;
+            if (lo_seen & (1u << ln)) lo_coll = 1;
+            lo_seen |= (1u << ln);
+        }
+    }
+
+    if (distinct == 1u) {
+        plan->mode = CSET_ONE_;
+        plan->ch1 = last_ch;
+        return;
+    }
+    if (!lo_coll) {
+        unsigned k;
+        plan->mode = CSET_LUT1_;
+        for (k = 0u; k < 16u; k++) plan->lut1[k] = (uint8_t)(k ^ 0x01u);
+        for (i = 0u; i < cl; i++) {
+            unsigned char c = cs[i];
+            plan->lut1[c & 0x0Fu] = c;
+        }
+        return;
+    }
+    if (distinct <= 8u) {
+        plan->mode = CSET_LUT2_;
+        memset(plan->lo_lut, 0, sizeof plan->lo_lut);
+        memset(plan->hi_lut, 0, sizeof plan->hi_lut);
+        for (i = 0u; i < distinct; i++) {
+            unsigned char c = uniq[i];
+            uint8_t bit = (uint8_t)(1u << i);
+            plan->lo_lut[c & 0x0Fu] |= bit;
+            plan->hi_lut[(c >> 4) & 0x0Fu] |= bit;
+        }
+        return;
+    }
+    plan->mode = CSET_BMP_;
+}
+
+static inline int cset_has_(const cset_plan_ *plan, unsigned char c)
+{
+    return (int)(((unsigned)plan->bmp[c >> 3] >> (c & 7u)) & 1u);
+}
+
+#if MSTR_UTF8_AVX2
+static inline uint32_t cset_mask32_avx2_(const cset_plan_ *plan, const char *p,
+                                         __m256i l1, __m256i l2, __m256i low_mask, __m256i zero)
+{
+    __m256i v = _mm256_loadu_si256((const __m256i *)(const void *)p);
+    if (plan->mode == CSET_LUT1_) {
+        __m256i cand = _mm256_shuffle_epi8(l1, _mm256_and_si256(v, low_mask));
+        return (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, cand));
+    } else {
+        __m256i lo = _mm256_shuffle_epi8(l1, _mm256_and_si256(v, low_mask));
+        __m256i hi = _mm256_shuffle_epi8(l2, _mm256_and_si256(_mm256_srli_epi16(v, 4), low_mask));
+        __m256i hit = _mm256_and_si256(lo, hi);
+        return ~(uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(hit, zero));
+    }
+}
+#elif MSTR_UTF8_SSSE3
+static inline uint32_t cset_mask16_ssse3_(const cset_plan_ *plan, const char *p,
+                                          __m128i l1, __m128i l2, __m128i low_mask, __m128i zero)
+{
+    __m128i v = _mm_loadu_si128((const __m128i *)(const void *)p);
+    if (plan->mode == CSET_LUT1_) {
+        __m128i cand = _mm_shuffle_epi8(l1, _mm_and_si128(v, low_mask));
+        return (uint32_t)(unsigned)_mm_movemask_epi8(_mm_cmpeq_epi8(v, cand));
+    } else {
+        __m128i lo = _mm_shuffle_epi8(l1, _mm_and_si128(v, low_mask));
+        __m128i hi = _mm_shuffle_epi8(l2, _mm_and_si128(_mm_srli_epi16(v, 4), low_mask));
+        __m128i hit = _mm_and_si128(lo, hi);
+        return (~(uint32_t)(unsigned)_mm_movemask_epi8(_mm_cmpeq_epi8(hit, zero))) & 0xFFFFu;
+    }
+}
+#elif MSTR_UTF8_NEON
+static inline uint32_t cset_mask16_neon_(const cset_plan_ *plan, const char *p,
+                                         uint8x16_t l1, uint8x16_t l2, uint8x16_t low_mask, uint8x16_t bmask)
+{
+    uint8x16_t v = vld1q_u8((const uint8_t *)p);
+    uint8x16_t eq, s0, s1, s2;
+    if (plan->mode == CSET_LUT1_) {
+        uint8x16_t cand = vqtbl1q_u8(l1, vandq_u8(v, low_mask));
+        eq = vceqq_u8(v, cand);
+    } else {
+        uint8x16_t lo = vqtbl1q_u8(l1, vandq_u8(v, low_mask));
+        uint8x16_t hi = vqtbl1q_u8(l2, vshrq_n_u8(v, 4));
+        eq = vmvnq_u8(vceqzq_u8(vandq_u8(lo, hi)));
+    }
+    s0 = vpaddq_u8(vandq_u8(eq, bmask), vdupq_n_u8(0));
+    s1 = vpaddq_u8(s0, s0);
+    s2 = vpaddq_u8(s1, s1);
+    return (uint32_t)vgetq_lane_u16(vreinterpretq_u16_u8(s2), 0);
+}
+#endif
+
+static size_t find_any_scalar_(const char *p, size_t n, const cset_plan_ *plan)
+{
+    size_t i;
+    for (i = 0u; i < n; i++) {
+        if (cset_has_(plan, (unsigned char)p[i])) return i;
+    }
+    return MSTR_NPOS;
+}
+
+size_t mstr_find_any(mstr hay, mstr chars)
+{
+    size_t n = mstr_len_p_(&hay);
+    size_t cl = mstr_len_p_(&chars);
+    const char *p = mstr_ptr(&hay);
+    const unsigned char *cs = (const unsigned char *)mstr_ptr(&chars);
+    cset_plan_ plan;
+    size_t i = 0u;
+
+    if (cl == 0u || n == 0u) return MSTR_NPOS;
+    cset_init_(&plan, cs, cl);
+    if (plan.mode == CSET_ONE_) return simd_find_byte_(p, n, plan.ch1);
+
+#if MSTR_UTF8_AVX2
+    if (n >= MSTR_SIMD_MIN_LEN && (plan.mode == CSET_LUT1_ || plan.mode == CSET_LUT2_)) {
+        uint8_t d1[32], d2[32];
+        __m256i l1, l2, low_mask = _mm256_set1_epi8(0x0F), zero = _mm256_setzero_si256();
+        const uint8_t *s1 = (plan.mode == CSET_LUT1_) ? plan.lut1 : plan.lo_lut;
+        memcpy(d1, s1, 16u); memcpy(d1 + 16u, s1, 16u);
+        memcpy(d2, plan.hi_lut, 16u); memcpy(d2 + 16u, plan.hi_lut, 16u);
+        l1 = _mm256_loadu_si256((const __m256i *)(const void *)d1);
+        l2 = _mm256_loadu_si256((const __m256i *)(const void *)d2);
+        for (; i + 32u <= n; i += 32u) {
+            uint32_t m = cset_mask32_avx2_(&plan, p + i, l1, l2, low_mask, zero);
+            if (m != 0u) return i + (size_t)iter_tzcnt32_(m);
+        }
+    }
+#elif MSTR_UTF8_SSSE3
+    if (n >= MSTR_SIMD_MIN_LEN && (plan.mode == CSET_LUT1_ || plan.mode == CSET_LUT2_)) {
+        const uint8_t *s1 = (plan.mode == CSET_LUT1_) ? plan.lut1 : plan.lo_lut;
+        __m128i l1 = _mm_loadu_si128((const __m128i *)(const void *)s1);
+        __m128i l2 = _mm_loadu_si128((const __m128i *)(const void *)plan.hi_lut);
+        __m128i low_mask = _mm_set1_epi8(0x0F), zero = _mm_setzero_si128();
+        for (; i + 16u <= n; i += 16u) {
+            uint32_t m = cset_mask16_ssse3_(&plan, p + i, l1, l2, low_mask, zero);
+            if (m != 0u) return i + (size_t)iter_tzcnt32_(m);
+        }
+    }
+#elif MSTR_UTF8_NEON
+    if (n >= MSTR_SIMD_MIN_LEN && (plan.mode == CSET_LUT1_ || plan.mode == CSET_LUT2_)) {
+        static const uint8_t bit_mask_data[16] = {
+            0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80,
+            0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80
+        };
+        const uint8_t *s1 = (plan.mode == CSET_LUT1_) ? plan.lut1 : plan.lo_lut;
+        uint8x16_t l1 = vld1q_u8(s1), l2 = vld1q_u8(plan.hi_lut);
+        uint8x16_t low_mask = vdupq_n_u8(0x0Fu), bmask = vld1q_u8(bit_mask_data);
+        for (; i + 16u <= n; i += 16u) {
+            uint32_t m = cset_mask16_neon_(&plan, p + i, l1, l2, low_mask, bmask);
+            if (m != 0u) return i + (size_t)iter_tzcnt32_(m);
+        }
+    }
+#endif
+    {
+        size_t tail = find_any_scalar_(p + i, n - i, &plan);
+        return (tail == MSTR_NPOS) ? MSTR_NPOS : i + tail;
+    }
+}
+
+mstr mstr_trim_chars(mstr s, mstr chars)
+{
+    size_t n = mstr_len_p_(&s);
+    size_t cl = mstr_len_p_(&chars);
+    const char *p = mstr_ptr(&s);
+    const unsigned char *cs = (const unsigned char *)mstr_ptr(&chars);
+    cset_plan_ plan;
+    size_t b = 0u, e = n;
+
+    if (n == 0u || cl == 0u) return s;
+    cset_init_(&plan, cs, cl);
+
+    if (cset_has_(&plan, (unsigned char)p[0])) {
+#if MSTR_UTF8_AVX2
+        if (n >= MSTR_SIMD_MIN_LEN && (plan.mode == CSET_LUT1_ || plan.mode == CSET_LUT2_)) {
+            uint8_t d1[32], d2[32];
+            __m256i l1, l2, low_mask = _mm256_set1_epi8(0x0F), zero = _mm256_setzero_si256();
+            const uint8_t *s1 = (plan.mode == CSET_LUT1_) ? plan.lut1 : plan.lo_lut;
+            memcpy(d1, s1, 16u); memcpy(d1 + 16u, s1, 16u);
+            memcpy(d2, plan.hi_lut, 16u); memcpy(d2 + 16u, plan.hi_lut, 16u);
+            l1 = _mm256_loadu_si256((const __m256i *)(const void *)d1);
+            l2 = _mm256_loadu_si256((const __m256i *)(const void *)d2);
+            while (e - b >= 32u) {
+                uint32_t m = cset_mask32_avx2_(&plan, p + b, l1, l2, low_mask, zero);
+                uint32_t non = ~m;
+                if (non != 0u) { b += (size_t)iter_tzcnt32_(non); break; }
+                b += 32u;
+            }
+        }
+#elif MSTR_UTF8_SSSE3
+        if (n >= MSTR_SIMD_MIN_LEN && (plan.mode == CSET_LUT1_ || plan.mode == CSET_LUT2_)) {
+            const uint8_t *s1 = (plan.mode == CSET_LUT1_) ? plan.lut1 : plan.lo_lut;
+            __m128i l1 = _mm_loadu_si128((const __m128i *)(const void *)s1);
+            __m128i l2 = _mm_loadu_si128((const __m128i *)(const void *)plan.hi_lut);
+            __m128i low_mask = _mm_set1_epi8(0x0F), zero = _mm_setzero_si128();
+            while (e - b >= 16u) {
+                uint32_t m = cset_mask16_ssse3_(&plan, p + b, l1, l2, low_mask, zero);
+                uint32_t non = (~m) & 0xFFFFu;
+                if (non != 0u) { b += (size_t)iter_tzcnt32_(non); break; }
+                b += 16u;
+            }
+        }
+#elif MSTR_UTF8_NEON
+        if (n >= MSTR_SIMD_MIN_LEN && (plan.mode == CSET_LUT1_ || plan.mode == CSET_LUT2_)) {
+            static const uint8_t bit_mask_data[16] = {
+                0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80,
+                0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80
+            };
+            const uint8_t *s1 = (plan.mode == CSET_LUT1_) ? plan.lut1 : plan.lo_lut;
+            uint8x16_t l1 = vld1q_u8(s1), l2 = vld1q_u8(plan.hi_lut);
+            uint8x16_t low_mask = vdupq_n_u8(0x0Fu), bmask = vld1q_u8(bit_mask_data);
+            while (e - b >= 16u) {
+                uint32_t m = cset_mask16_neon_(&plan, p + b, l1, l2, low_mask, bmask);
+                uint32_t non = (~m) & 0xFFFFu;
+                if (non != 0u) { b += (size_t)iter_tzcnt32_(non); break; }
+                b += 16u;
+            }
+        }
+#endif
+        while (b < e && cset_has_(&plan, (unsigned char)p[b])) b++;
+    }
+
+    if (e > b && cset_has_(&plan, (unsigned char)p[e - 1u])) {
+#if MSTR_UTF8_AVX2
+        if (e - b >= 32u && (plan.mode == CSET_LUT1_ || plan.mode == CSET_LUT2_)) {
+            uint8_t d1[32], d2[32];
+            __m256i l1, l2, low_mask = _mm256_set1_epi8(0x0F), zero = _mm256_setzero_si256();
+            const uint8_t *s1 = (plan.mode == CSET_LUT1_) ? plan.lut1 : plan.lo_lut;
+            memcpy(d1, s1, 16u); memcpy(d1 + 16u, s1, 16u);
+            memcpy(d2, plan.hi_lut, 16u); memcpy(d2 + 16u, plan.hi_lut, 16u);
+            l1 = _mm256_loadu_si256((const __m256i *)(const void *)d1);
+            l2 = _mm256_loadu_si256((const __m256i *)(const void *)d2);
+            while (e - b >= 32u) {
+                uint32_t m = cset_mask32_avx2_(&plan, p + e - 32u, l1, l2, low_mask, zero);
+                uint32_t non = ~m;
+                if (non != 0u) { e -= (size_t)iter_clz32_(non); break; }
+                e -= 32u;
+            }
+        }
+#elif MSTR_UTF8_SSSE3
+        if (e - b >= 16u && (plan.mode == CSET_LUT1_ || plan.mode == CSET_LUT2_)) {
+            const uint8_t *s1 = (plan.mode == CSET_LUT1_) ? plan.lut1 : plan.lo_lut;
+            __m128i l1 = _mm_loadu_si128((const __m128i *)(const void *)s1);
+            __m128i l2 = _mm_loadu_si128((const __m128i *)(const void *)plan.hi_lut);
+            __m128i low_mask = _mm_set1_epi8(0x0F), zero = _mm_setzero_si128();
+            while (e - b >= 16u) {
+                uint32_t m = cset_mask16_ssse3_(&plan, p + e - 16u, l1, l2, low_mask, zero);
+                uint32_t non = (~m) & 0xFFFFu;
+                if (non != 0u) { e -= (size_t)(iter_clz32_(non) - 16u); break; }
+                e -= 16u;
+            }
+        }
+#elif MSTR_UTF8_NEON
+        if (e - b >= 16u && (plan.mode == CSET_LUT1_ || plan.mode == CSET_LUT2_)) {
+            static const uint8_t bit_mask_data[16] = {
+                0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80,
+                0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80
+            };
+            const uint8_t *s1 = (plan.mode == CSET_LUT1_) ? plan.lut1 : plan.lo_lut;
+            uint8x16_t l1 = vld1q_u8(s1), l2 = vld1q_u8(plan.hi_lut);
+            uint8x16_t low_mask = vdupq_n_u8(0x0Fu), bmask = vld1q_u8(bit_mask_data);
+            while (e - b >= 16u) {
+                uint32_t m = cset_mask16_neon_(&plan, p + e - 16u, l1, l2, low_mask, bmask);
+                uint32_t non = (~m) & 0xFFFFu;
+                if (non != 0u) { e -= (size_t)(iter_clz32_(non) - 16u); break; }
+                e -= 16u;
+            }
+        }
+#endif
+        while (e > b && cset_has_(&plan, (unsigned char)p[e - 1u])) e--;
+    }
+
+    return mstr_sub_(&s, b, e - b);
+}
+
+mstr *mstr_split_any(mstr s, mstr delims, size_t *count)
+{
+    size_t n = mstr_len_p_(&s);
+    size_t dl = mstr_len_p_(&delims);
+    const char *p = iter_raw_ptr_(&s);
+    const unsigned char *ds = (const unsigned char *)iter_raw_ptr_(&delims);
+    cset_plan_ plan;
+    size_t stack_offs[SPLIT_STACK_CAP];
+    size_t *offs = stack_offs;
+    size_t cap = SPLIT_STACK_CAP, k = 0u, ntok, i, start, scan = 0u;
+    mstr *out;
+
+    if (dl == 0u) {
+        out = (mstr *)mstr_scope_alloc(sizeof(mstr));
+        iter_set_tok_(&out[0], &s, p, 0u, n);
+        if (count) *count = 1u;
+        return out;
+    }
+
+    cset_init_(&plan, ds, dl);
+    if (plan.mode == CSET_ONE_) {
+        if (n >= MSTR_SIMD_MIN_LEN) {
+            while (n - scan >= 64u) {
+                uint64_t m = iter_mask64_(p + scan, plan.ch1);
+                while (m != 0u) {
+                    unsigned tz = iter_ctz64_(m);
+                    m &= m - 1u;
+                    if (k == cap) offs = split_grow_(offs, &cap, stack_offs);
+                    offs[k++] = scan + tz;
+                }
+                scan += 64u;
+            }
+        }
+        for (; scan < n; scan++) {
+            if ((unsigned char)p[scan] == plan.ch1) {
+                if (k == cap) offs = split_grow_(offs, &cap, stack_offs);
+                offs[k++] = scan;
+            }
+        }
+    } else {
+#if MSTR_UTF8_AVX2
+        if (n >= MSTR_SIMD_MIN_LEN && (plan.mode == CSET_LUT1_ || plan.mode == CSET_LUT2_)) {
+            uint8_t d1[32], d2[32];
+            __m256i l1, l2, low_mask = _mm256_set1_epi8(0x0F), zero = _mm256_setzero_si256();
+            const uint8_t *s1 = (plan.mode == CSET_LUT1_) ? plan.lut1 : plan.lo_lut;
+            memcpy(d1, s1, 16u); memcpy(d1 + 16u, s1, 16u);
+            memcpy(d2, plan.hi_lut, 16u); memcpy(d2 + 16u, plan.hi_lut, 16u);
+            l1 = _mm256_loadu_si256((const __m256i *)(const void *)d1);
+            l2 = _mm256_loadu_si256((const __m256i *)(const void *)d2);
+            while (n - scan >= 32u) {
+                uint32_t m = cset_mask32_avx2_(&plan, p + scan, l1, l2, low_mask, zero);
+                while (m != 0u) {
+                    unsigned tz = iter_tzcnt32_(m);
+                    m &= m - 1u;
+                    if (k == cap) offs = split_grow_(offs, &cap, stack_offs);
+                    offs[k++] = scan + tz;
+                }
+                scan += 32u;
+            }
+        }
+#elif MSTR_UTF8_SSSE3
+        if (n >= MSTR_SIMD_MIN_LEN && (plan.mode == CSET_LUT1_ || plan.mode == CSET_LUT2_)) {
+            const uint8_t *s1 = (plan.mode == CSET_LUT1_) ? plan.lut1 : plan.lo_lut;
+            __m128i l1 = _mm_loadu_si128((const __m128i *)(const void *)s1);
+            __m128i l2 = _mm_loadu_si128((const __m128i *)(const void *)plan.hi_lut);
+            __m128i low_mask = _mm_set1_epi8(0x0F), zero = _mm_setzero_si128();
+            while (n - scan >= 16u) {
+                uint32_t m = cset_mask16_ssse3_(&plan, p + scan, l1, l2, low_mask, zero);
+                while (m != 0u) {
+                    unsigned tz = iter_tzcnt32_(m);
+                    m &= m - 1u;
+                    if (k == cap) offs = split_grow_(offs, &cap, stack_offs);
+                    offs[k++] = scan + tz;
+                }
+                scan += 16u;
+            }
+        }
+#elif MSTR_UTF8_NEON
+        if (n >= MSTR_SIMD_MIN_LEN && (plan.mode == CSET_LUT1_ || plan.mode == CSET_LUT2_)) {
+            static const uint8_t bit_mask_data[16] = {
+                0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80,
+                0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80
+            };
+            const uint8_t *s1 = (plan.mode == CSET_LUT1_) ? plan.lut1 : plan.lo_lut;
+            uint8x16_t l1 = vld1q_u8(s1), l2 = vld1q_u8(plan.hi_lut);
+            uint8x16_t low_mask = vdupq_n_u8(0x0Fu), bmask = vld1q_u8(bit_mask_data);
+            while (n - scan >= 16u) {
+                uint32_t m = cset_mask16_neon_(&plan, p + scan, l1, l2, low_mask, bmask);
+                while (m != 0u) {
+                    unsigned tz = iter_tzcnt32_(m);
+                    m &= m - 1u;
+                    if (k == cap) offs = split_grow_(offs, &cap, stack_offs);
+                    offs[k++] = scan + tz;
+                }
+                scan += 16u;
+            }
+        }
+#endif
+        for (; scan < n; scan++) {
+            if (cset_has_(&plan, (unsigned char)p[scan])) {
+                if (k == cap) offs = split_grow_(offs, &cap, stack_offs);
+                offs[k++] = scan;
+            }
+        }
+    }
+
+    ntok = add_(k, 1u);
+    out = (mstr *)mstr_scope_alloc(mul_(ntok, sizeof(mstr)));
+    start = 0u;
+    for (i = 0u; i < k; i++) {
+        size_t end = offs[i];
+        iter_set_tok_(&out[i], &s, p, start, end - start);
+        start = end + 1u;
+    }
+    iter_set_tok_(&out[k], &s, p, start, n - start);
+
+    if (offs != stack_offs) mm_free(offs);
+    if (count) *count = ntok;
+    return out;
+}
+
 /* Ownership: boxes */
 
 mstr_box mstr_own(mstr s)
@@ -5681,5 +6116,30 @@ mstr mstr_test_pipe_repl_tiled_(mstr s, const mstr *froms, const mstr *tos, cons
         ops[i].s1 = tos[i];
     }
     return pipe_exec_fused_repl_run_tiled_(s, ops, count, trim_left, trim_right, tile_size);
+}
+int mstr_test_cset_mode_(mstr chars)
+{
+    cset_plan_ plan;
+    cset_init_(&plan, (const unsigned char *)mstr_ptr(&chars), mstr_len(chars));
+    return plan.mode;
+}
+size_t mstr_test_find_any_scalar_(mstr hay, mstr chars)
+{
+    cset_plan_ plan;
+    size_t cl = mstr_len(chars);
+    if (cl == 0u) return MSTR_NPOS;
+    cset_init_(&plan, (const unsigned char *)mstr_ptr(&chars), cl);
+    return find_any_scalar_(mstr_ptr(&hay), mstr_len(hay), &plan);
+}
+mstr mstr_test_trim_chars_scalar_(mstr s, mstr chars)
+{
+    cset_plan_ plan;
+    size_t n = mstr_len(s), cl = mstr_len(chars), b = 0u, e = n;
+    const char *p = mstr_ptr(&s);
+    if (n == 0u || cl == 0u) return s;
+    cset_init_(&plan, (const unsigned char *)mstr_ptr(&chars), cl);
+    while (b < e && cset_has_(&plan, (unsigned char)p[b])) b++;
+    while (e > b && cset_has_(&plan, (unsigned char)p[e - 1u])) e--;
+    return mstr_sub_(&s, b, e - b);
 }
 #endif
