@@ -41,6 +41,9 @@ static void *reader(void *arg)
         size_t k, n = mstr_len(v);
         for (k = 0; k < n; k++) sum += (unsigned char)mstr_ptr(&v)[k];
         bad += sum != expect_sum;
+        /* Concurrent lazy fingerprint initialization and subset filtering */
+        bad += (mstr_shared_contains(extra, S("0123456789abcdef")) != 1);
+        bad += (mstr_shared_contains(extra, S("MISSING_NEEDLE")) != 0);
         mstr_share_release(extra);
     }
     mstr_share_release(mine);

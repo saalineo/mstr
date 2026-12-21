@@ -327,6 +327,81 @@ static void test_share_basic(void)
     mstr_share_release(tiny);
 }
 
+static void test_lazy_fingerprints_and_zonemap(void)
+{
+    /* 1. Lazy zero-init & zero-overhead when unused */
+    mstr_scope {
+        mstr s = mstr_cat(S("alpha_beta_gamma_"), S("delta_epsilon_zeta"));
+        mstr_box empty = {0};
+        mstr_box small = mstr_own(S("small_sso_box"));
+        mstr_box heap = mstr_own(s);
+        mstr_shared *sh = mstr_share(s);
+
+        CHECK(mstr_box_fp_raw_(&heap) == 0u);
+        CHECK(mstr_shared_fp_raw_(sh) == 0u);
+        (void)mstr_unbox(&heap);
+        (void)mstr_share_get(sh);
+        CHECK(mstr_box_fp_raw_(&heap) == 0u);   /* unbox did not compute fp */
+        CHECK(mstr_shared_fp_raw_(sh) == 0u);   /* share_get did not compute fp */
+
+        CHECK(mstr_box_contains(&empty, S("")) == 1);
+        CHECK(mstr_box_contains(&empty, S("a")) == 0);
+        CHECK(mstr_box_contains(&small, S("sso")) == 1);
+        CHECK(mstr_box_contains(&small, S("xyz")) == 0);
+
+        CHECK(mstr_box_contains(&heap, S("XYZ")) == 0);
+        CHECK(mstr_box_fp_raw_(&heap) == mstr_fp64(s));
+        CHECK(mstr_box_contains(&heap, S("beta_gamma")) == 1);
+
+        CHECK(mstr_shared_contains(sh, S("XYZ")) == 0);
+        CHECK(mstr_shared_fp_raw_(sh) == mstr_fp64(s));
+        CHECK(mstr_shared_contains(sh, S("delta_epsilon")) == 1);
+        CHECK(mstr_shared_contains(sh, S("")) == 1);
+
+        mstr_box_free(&heap);
+        mstr_box_free(&small);
+        mstr_share_release(sh);
+    }
+
+    /* 2. Batch / zonemap filtering across 64 boxes and 64 shared blocks */
+    {
+        enum { NBLOCKS = 64, NQUERIES = 16 };
+        mstr_box boxes[NBLOCKS];
+        mstr_shared *shares[NBLOCKS];
+        int i, q;
+        for (i = 0; i < NBLOCKS; i++) mstr_scope {
+            mstr base = mstr_repeat(S("0123456789abcdef_"), 4);
+            mstr row = (i % 7 == 0) ? mstr_cat(base, S("ERROR_TIMEOUT")) : mstr_cat(base, S("INFO_OK"));
+            boxes[i] = mstr_own(row);
+            shares[i] = mstr_share(row);
+            CHECK(mstr_box_fp_raw_(&boxes[i]) == 0u);
+            CHECK(mstr_shared_fp_raw_(shares[i]) == 0u);
+        }
+        for (q = 0; q < NQUERIES; q++) {
+            mstr ndl = (q % 4 == 0) ? S("ERROR_TIMEOUT")
+                     : (q % 4 == 1) ? S("INFO_OK")
+                     : (q % 4 == 2) ? S("CRITICAL_PANIC")
+                                    : S("0123456789");
+            size_t box_hits = 0u, share_hits = 0u, ref_hits = 0u;
+            for (i = 0; i < NBLOCKS; i++) {
+                int bh = mstr_box_contains(&boxes[i], ndl);
+                int shh = mstr_shared_contains(shares[i], ndl);
+                int rh = mstr_contains(mstr_unbox(&boxes[i]), ndl);
+                CHECK(bh == rh);
+                CHECK(shh == rh);
+                box_hits += (size_t)bh;
+                share_hits += (size_t)shh;
+                ref_hits += (size_t)rh;
+            }
+            CHECK(box_hits == ref_hits && share_hits == ref_hits);
+        }
+        for (i = 0; i < NBLOCKS; i++) {
+            mstr_box_free(&boxes[i]);
+            mstr_share_release(shares[i]);
+        }
+    }
+}
+
 int main(void)
 {
     test_box_basic();
@@ -339,6 +414,7 @@ int main(void)
     test_box_temporal_death();
 #endif
     test_share_basic();
+    test_lazy_fingerprints_and_zonemap();
     printf("%d checks, %d failed\n", g_run, g_fail);
     return g_fail != 0;
 }

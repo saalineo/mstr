@@ -543,7 +543,7 @@ size_t mstr_scope_remaining(void)
     return scope_remaining_at_(t, t->depth);
 }
 
-#define BOX_HDR 16u
+#define BOX_HDR 24u
 #define BOX_MAGIC_LIVE 0x4D535452u /* "MSTR" */
 #define BOX_MAGIC_DEAD 0x44454144u /* "DEAD" */
 enum { BOX_EMPTY = 0, BOX_SMALL = 1, BOX_HEAP = 2, BOX_FREED = 3 };
@@ -552,6 +552,7 @@ typedef struct bhdr {
     uint32_t magic;
     uint32_t key;
     uint64_t len;
+    uint64_t fp; /* 0 = uncomputed; lazily populated on first mstr_box_contains */
 } bhdr;
 typedef char bhdr_fits_[(sizeof(bhdr) == BOX_HDR) ? 1 : -1];
 
@@ -1839,16 +1840,10 @@ static const unsigned char fp64_bin_[256] = {
     56u, 56u, 57u, 57u, 58u, 58u, 59u, 59u, 60u, 60u, 61u, 61u, 62u, 62u, 63u, 63u
 };
 
-uint64_t mstr_fp64_p(const mstr *s)
+static uint64_t fp64_bytes_(const unsigned char *p, size_t n)
 {
-    size_t n, i = 0u;
-    const unsigned char *p;
+    size_t i = 0u;
     uint64_t fp0 = 0u, fp1 = 0u, fp2 = 0u, fp3 = 0u;
-#ifdef MSTR_CHECKED
-    if (!s) mstr_fail_(0, 0, "mstr_fp64_p: null pointer");
-#endif
-    n = mstr_len_p_(s);
-    p = (const unsigned char *)mstr_ptr(s);
     for (; i + 4u <= n; i += 4u) {
         fp0 |= UINT64_C(1) << fp64_bin_[p[i]];
         fp1 |= UINT64_C(1) << fp64_bin_[p[i + 1u]];
@@ -1859,6 +1854,18 @@ uint64_t mstr_fp64_p(const mstr *s)
         fp0 |= UINT64_C(1) << fp64_bin_[p[i]];
     }
     return fp0 | fp1 | fp2 | fp3;
+}
+
+uint64_t mstr_fp64_p(const mstr *s)
+{
+    size_t n;
+    const unsigned char *p;
+#ifdef MSTR_CHECKED
+    if (!s) mstr_fail_(0, 0, "mstr_fp64_p: null pointer");
+#endif
+    n = mstr_len_p_(s);
+    p = (const unsigned char *)mstr_ptr(s);
+    return fp64_bytes_(p, n);
 }
 
 uint64_t mstr_fp64(mstr s)
@@ -2702,6 +2709,7 @@ mstr_box mstr_own(mstr s)
         h.magic = BOX_MAGIC_LIVE;
         h.key = next_box_key(ts_get());
         h.len = n;
+        h.fp = 0u;
         memcpy(raw, &h, sizeof h);
         b.ptr = raw + BOX_HDR;
         memcpy(b.ptr, mstr_ptr(&s), n);
@@ -2796,10 +2804,11 @@ void mstr_box_free(mstr_box *b)
 
 /* Sharing across threads */
 
-#define SHARE_HDR 16u
+#define SHARE_HDR 24u
 struct mstr_shared {
     mstr_au64 refs;
     uint64_t len;
+    mstr_au64 fp; /* 0 = uncomputed; lazily initialized with relaxed atomics */
 };
 typedef char share_hdr_fits_[(sizeof(struct mstr_shared) <= SHARE_HDR) ? 1 : -1];
 
@@ -2812,6 +2821,7 @@ mstr_shared *mstr_share(mstr s)
     char *d = (char *)sh + SHARE_HDR;
     a_store(&sh->refs, 1u);
     sh->len = n;
+    a_store(&sh->fp, 0u);
     if (n) memcpy(d, mstr_ptr(&s), n);
     d[n] = '\0';
     return sh;
@@ -2835,6 +2845,101 @@ mstr mstr_share_get(const mstr_shared *sh)
     size_t n = (size_t)sh->len;
     if (n <= MSTR_SSO_MAX) return mstr_make_sso_(share_data(sh), n);
     return mstr_make_long_(MSTR_VIEW, share_data(sh), n, 0, 0);
+}
+
+int mstr_box_contains(const mstr_box *b, mstr needle)
+{
+    size_t nl;
+#ifdef MSTR_CHECKED
+    if (!b) mstr_fail_(0, 0, "mstr_box_contains: null pointer");
+#endif
+    MSTR_VALIDATE_(&needle);
+    nl = mstr_len(needle);
+    switch (b->kind) {
+    case BOX_EMPTY:
+#ifdef MSTR_CHECKED
+        if (b->ptr != 0 || b->len != 0)
+            mstr_fail_(0, 0, "mstr_box_contains: corrupted empty box metadata");
+#endif
+        return nl == 0u;
+    case BOX_SMALL:
+#ifdef MSTR_CHECKED
+        mstr_check_(&b->small_);
+        if (mstr_state(&b->small_) != MSTR_SSO || b->len != mstr_sso_len_(&b->small_) || b->ptr != 0)
+            mstr_fail_(0, 0, "mstr_box_contains: corrupted small box metadata");
+#endif
+        return mstr_contains(b->small_, needle);
+    case BOX_HEAP: {
+        bhdr h;
+        uint64_t ndl_fp;
+#ifdef MSTR_CHECKED
+        if (!b->ptr || b->len <= MSTR_SSO_MAX)
+            mstr_fail_(0, 0, "mstr_box_contains: corrupted heap box metadata");
+#endif
+        memcpy(&h, b->ptr - BOX_HDR, sizeof h);
+#ifdef MSTR_CHECKED
+        if (h.magic != BOX_MAGIC_LIVE || h.key == 0)
+            mstr_fail_(0, 0, "mstr_box_contains: the box was already freed");
+        if (h.len != b->len)
+            mstr_fail_(0, 0, "mstr_box_contains: corrupted heap box length");
+#endif
+        if (nl == 0u) return 1;
+        if (nl > b->len) return 0;
+        if (h.fp == 0u) {
+            h.fp = fp64_bytes_((const unsigned char *)b->ptr, b->len);
+            memcpy(b->ptr - BOX_HDR + offsetof(bhdr, fp), &h.fp, sizeof h.fp);
+        }
+        ndl_fp = mstr_fp64_p(&needle);
+        if (!mstr_fp64_may_contain(h.fp, ndl_fp)) return 0;
+        return raw_find(b->ptr, b->len, mstr_ptr(&needle), nl) != MSTR_NPOS;
+    }
+    case BOX_FREED:
+#ifdef MSTR_CHECKED
+        mstr_fail_(0, 0, "mstr_box_contains: the box was already freed");
+#endif
+        return 0;
+    default:
+#ifdef MSTR_CHECKED
+        mstr_fail_(0, 0, "mstr_box_contains: invalid or uninitialized box");
+#endif
+        return 0;
+    }
+}
+
+int mstr_shared_contains(const mstr_shared *sh, mstr needle)
+{
+    size_t n, nl;
+    uint64_t hay_fp, ndl_fp;
+#ifdef MSTR_CHECKED
+    if (!sh) mstr_fail_(0, 0, "mstr_shared_contains: null pointer");
+#endif
+    MSTR_VALIDATE_(&needle);
+    n = (size_t)sh->len;
+    nl = mstr_len(needle);
+    if (nl == 0u) return 1;
+    if (nl > n) return 0;
+    hay_fp = a_load((mstr_au64 *)&sh->fp);
+    if (hay_fp == 0u) {
+        hay_fp = fp64_bytes_((const unsigned char *)share_data(sh), n);
+        a_store((mstr_au64 *)&sh->fp, hay_fp);
+    }
+    ndl_fp = mstr_fp64_p(&needle);
+    if (!mstr_fp64_may_contain(hay_fp, ndl_fp)) return 0;
+    return raw_find(share_data(sh), n, mstr_ptr(&needle), nl) != MSTR_NPOS;
+}
+
+uint64_t mstr_box_fp_raw_(const mstr_box *b)
+{
+    bhdr h;
+    if (!b || b->kind != BOX_HEAP || !b->ptr) return 0u;
+    memcpy(&h, b->ptr - BOX_HDR, sizeof h);
+    return h.fp;
+}
+
+uint64_t mstr_shared_fp_raw_(const mstr_shared *sh)
+{
+    if (!sh) return 0u;
+    return a_load((mstr_au64 *)&sh->fp);
 }
 
 size_t mstr_share_refs_(const mstr_shared *sh) { return (size_t)a_load((mstr_au64 *)&sh->refs); }

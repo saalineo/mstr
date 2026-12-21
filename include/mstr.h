@@ -479,6 +479,7 @@ typedef struct mstr_box {
 
 mstr_box mstr_own(mstr s);             /* copies; does not consume s */
 mstr mstr_unbox(const mstr_box *b);    /* SSO copy, or a VIEW into the box buffer */
+int mstr_box_contains(const mstr_box *b, mstr needle);
 void mstr_box_free(mstr_box *b);       /* idempotent */
 #ifdef MSTR_GNU_
 #define mstr_box_auto mstr_box __attribute__((cleanup(mstr_box_free)))
@@ -497,7 +498,10 @@ mstr_shared *mstr_share(mstr s);
 mstr_shared *mstr_share_retain(mstr_shared *sh); /* returns sh */
 void mstr_share_release(mstr_shared *sh);
 mstr mstr_share_get(const mstr_shared *sh);      /* SSO copy or VIEW */
+int mstr_shared_contains(const mstr_shared *sh, mstr needle);
 size_t mstr_share_refs_(const mstr_shared *sh);  /* diagnostics only */
+uint64_t mstr_box_fp_raw_(const mstr_box *b);    /* diagnostics only: 0 = uncomputed */
+uint64_t mstr_shared_fp_raw_(const mstr_shared *sh); /* diagnostics only: 0 = uncomputed */
 
 /*  UTF-8 layer (optional; the core stays byte-oriented, R5) 
  * INVALID-INPUT POLICY: replace, never reject. Decoding follows the Unicode
