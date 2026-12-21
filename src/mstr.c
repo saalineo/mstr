@@ -3489,6 +3489,87 @@ size_t mstr_u8_count(mstr s)
     return mstr_u8_count_bytes_(mstr_ptr(&s), mstr_len(s));
 }
 
+#ifdef MSTR_TEST_SIMD
+typedef struct u8_tile_state_ {
+    unsigned char tail[3];
+    unsigned tail_len;
+    int valid;
+    size_t count;
+} u8_tile_state_;
+
+static void u8_tile_init_(u8_tile_state_ *st)
+{
+    st->tail_len = 0u;
+    st->valid = 1;
+    st->count = 0u;
+}
+
+static void u8_tile_feed_(u8_tile_state_ *st, const char *p, size_t n)
+{
+    size_t hold = 0u, body;
+    if (n == 0u) return;
+    if (st->tail_len > 0u) {
+        if (st->tail_len + n < 4u) {
+            memcpy(st->tail + st->tail_len, p, n);
+            st->tail_len += (unsigned)n;
+            return;
+        }
+        {
+            unsigned char buf[7];
+            size_t take = (n < 4u) ? n : 4u;
+            size_t avail = (size_t)st->tail_len + take;
+            size_t pos = 0u, adv;
+            int ok;
+            memcpy(buf, st->tail, st->tail_len);
+            memcpy(buf + st->tail_len, p, take);
+            while (pos < (size_t)st->tail_len) {
+                if (avail - pos < 4u) {
+                    st->tail_len = (unsigned)(avail - pos);
+                    memcpy(st->tail, buf + pos, st->tail_len);
+                    return;
+                }
+                (void)mstr_u8_decode((const char *)buf + pos, avail - pos, &adv, &ok);
+                if (!ok) st->valid = 0;
+                st->count++;
+                pos += adv;
+            }
+            {
+                size_t consumed = pos - (size_t)st->tail_len;
+                p += consumed;
+                n -= consumed;
+                st->tail_len = 0u;
+            }
+        }
+    }
+    if (n == 0u) return;
+    if ((unsigned char)p[n - 1u] >= 0xC0u) hold = 1u;
+    else if (n >= 2u && (unsigned char)p[n - 2u] >= 0xE0u) hold = 2u;
+    else if (n >= 3u && (unsigned char)p[n - 3u] >= 0xF0u) hold = 3u;
+    body = n - hold;
+    if (body > 0u) {
+        if (st->valid && !mstr_u8_valid_bytes_(p, body)) st->valid = 0;
+        st->count += mstr_u8_count_bytes_(p, body);
+    }
+    if (hold > 0u) {
+        memcpy(st->tail, p + body, hold);
+        st->tail_len = (unsigned)hold;
+    }
+}
+
+static void u8_tile_finish_(u8_tile_state_ *st)
+{
+    size_t pos = 0u, adv;
+    int ok;
+    while (pos < (size_t)st->tail_len) {
+        (void)mstr_u8_decode((const char *)st->tail + pos, (size_t)st->tail_len - pos, &adv, &ok);
+        if (!ok) st->valid = 0;
+        st->count++;
+        pos += adv;
+    }
+    st->tail_len = 0u;
+}
+#endif
+
 mstr mstr_u8_from_cp(uint32_t cp)
 {
     char b[4];
@@ -4408,10 +4489,21 @@ typedef struct pipe_repl_stage {
     unsigned char ring[PIPE_REPL_RING_CAP_];
 } pipe_repl_stage;
 
+enum {
+    MSTR_TILE_16K_ = 16384u,
+    MSTR_TILE_32K_ = 32768u,
+    MSTR_TILE_64K_ = 65536u,
+    MSTR_TILE_THRESHOLD_ = 262144u
+};
+
 typedef struct pipe_repl_ctx {
     pipe_repl_stage *stages;
     unsigned nstages;
     int emit;
+    int trim_left;
+    int trim_right;
+    int trim_leading_done;
+    size_t pending_ws;
     size_t out_len;
     char *out_buf;
     size_t out_pos;
@@ -4450,9 +4542,31 @@ static inline int pipe_repl_ring_eq_(const pipe_repl_stage *s)
 static void pipe_repl_emit_sink_(pipe_repl_ctx *ctx, const char *p, size_t n)
 {
     if (n == 0u) return;
+    if (ctx->trim_left && !ctx->trim_leading_done) {
+        size_t i = 0u;
+        while (i < n && is_ws_(p[i])) i++;
+        if (i == n) return;
+        ctx->trim_leading_done = 1;
+        p += i;
+        n -= i;
+    }
     if (!ctx->emit) {
-        ctx->out_len = add_(ctx->out_len, n);
+        if (ctx->trim_right) {
+            size_t k = n;
+            while (k > 0u && is_ws_(p[k - 1u])) k--;
+            if (k == 0u) {
+                ctx->pending_ws = add_(ctx->pending_ws, n);
+                return;
+            }
+            ctx->out_len = add_(ctx->out_len, add_(ctx->pending_ws, k));
+            ctx->pending_ws = n - k;
+        } else {
+            ctx->out_len = add_(ctx->out_len, n);
+        }
     } else {
+        size_t rem = ctx->out_len - ctx->out_pos;
+        if (n > rem) n = rem;
+        if (n == 0u) return;
         memcpy(ctx->out_buf + ctx->out_pos, p, n);
         ctx->out_pos += n;
     }
@@ -4472,29 +4586,40 @@ static void pipe_repl_push_stage_(pipe_repl_ctx *ctx, unsigned idx, const char *
         return;
     }
 
-    while (s->len > 0u && n > 0u) {
-        size_t want = s->fl - (size_t)s->len;
-        size_t take = (n < want) ? n : want;
-        pipe_repl_ring_append_(s, p, take);
-        p += take;
-        n -= take;
-        if ((size_t)s->len < s->fl) return;
-        if (pipe_repl_ring_eq_(s)) {
-            s->head = 0u;
-            s->len = 0u;
-            s->changed = 1;
-            pipe_repl_push_stage_(ctx, idx + 1u, s->tp, s->tl);
-            if (!s->all) {
-                s->done = 1;
-                pipe_repl_push_stage_(ctx, idx + 1u, p, n);
-                return;
+    if (s->len > 0u) {
+        unsigned old_rem = s->len;
+        while (s->len > 0u && n > 0u) {
+            size_t want = s->fl - (size_t)s->len;
+            size_t take = (n < want) ? n : want;
+            pipe_repl_ring_append_(s, p, take);
+            p += take;
+            n -= take;
+            if ((size_t)s->len < s->fl) return;
+            if (pipe_repl_ring_eq_(s)) {
+                s->head = 0u;
+                s->len = 0u;
+                s->changed = 1;
+                pipe_repl_push_stage_(ctx, idx + 1u, s->tp, s->tl);
+                if (!s->all) {
+                    s->done = 1;
+                    pipe_repl_push_stage_(ctx, idx + 1u, p, n);
+                    return;
+                }
+                break;
+            } else {
+                unsigned char ch = s->ring[s->head];
+                s->head = (s->head + 1u) & (PIPE_REPL_RING_CAP_ - 1u);
+                s->len--;
+                if (s->len == 0u) s->head = 0u;
+                pipe_repl_push_stage_(ctx, idx + 1u, (const char *)&ch, 1u);
+                if (--old_rem == 0u) {
+                    p -= s->len;
+                    n += s->len;
+                    s->head = 0u;
+                    s->len = 0u;
+                    break;
+                }
             }
-        } else {
-            unsigned char ch = s->ring[s->head];
-            s->head = (s->head + 1u) & (PIPE_REPL_RING_CAP_ - 1u);
-            s->len--;
-            if (s->len == 0u) s->head = 0u;
-            pipe_repl_push_stage_(ctx, idx + 1u, (const char *)&ch, 1u);
         }
     }
 
@@ -4528,10 +4653,18 @@ static void pipe_repl_push_stage_(pipe_repl_ctx *ctx, unsigned idx, const char *
     }
 }
 
-static void pipe_repl_run_pass_(pipe_repl_ctx *ctx, const char *sp, size_t sl)
+static void pipe_repl_run_pass_tiled_(pipe_repl_ctx *ctx, const char *sp, size_t sl, size_t tile_size)
 {
     unsigned i;
-    pipe_repl_push_stage_(ctx, 0u, sp, sl);
+    if (tile_size == 0u || tile_size >= sl) {
+        pipe_repl_push_stage_(ctx, 0u, sp, sl);
+    } else {
+        size_t off;
+        for (off = 0u; off < sl; off += tile_size) {
+            size_t chunk = (sl - off < tile_size) ? (sl - off) : tile_size;
+            pipe_repl_push_stage_(ctx, 0u, sp + off, chunk);
+        }
+    }
     for (i = 0u; i < ctx->nstages; i++) {
         pipe_repl_stage *s = &ctx->stages[i];
         if (s->len > 0u) {
@@ -4548,7 +4681,8 @@ static void pipe_repl_run_pass_(pipe_repl_ctx *ctx, const char *sp, size_t sl)
     }
 }
 
-static mstr pipe_exec_fused_repl_run_(mstr cur, const mstr_xf_op *ops, unsigned count)
+static mstr pipe_exec_fused_repl_run_tiled_(mstr cur, const mstr_xf_op *ops, unsigned count,
+                                           int trim_left, int trim_right, size_t tile_size)
 {
     pipe_repl_stage stages[MSTR_PIPE_MAX_];
     pipe_repl_ctx ctx;
@@ -4590,15 +4724,26 @@ static mstr pipe_exec_fused_repl_run_(mstr cur, const mstr_xf_op *ops, unsigned 
     ctx.stages = stages;
     ctx.nstages = count;
     ctx.emit = 0;
+    ctx.trim_left = trim_left;
+    ctx.trim_right = trim_right;
+    ctx.trim_leading_done = 0;
+    ctx.pending_ws = 0u;
     ctx.out_len = 0u;
     ctx.out_buf = 0;
     ctx.out_pos = 0u;
-    pipe_repl_run_pass_(&ctx, sp, sl);
+    pipe_repl_run_pass_tiled_(&ctx, sp, sl, tile_size);
 
     for (i = 0u; i < count; i++) {
         if (stages[i].changed) { any_changed = 1; break; }
     }
-    if (!any_changed) return cur;
+    if (!any_changed) {
+        if (!trim_left && !trim_right) return cur;
+        {
+            size_t tb = 0u, te = 0u;
+            trim_bounds_(sp, sl, trim_left, trim_right, &tb, &te);
+            return mstr_sub_(&cur, tb, te - tb);
+        }
+    }
     if (ctx.out_len == 0u) return mstr_empty();
 
     /* Allocate final output buffer once */
@@ -4612,10 +4757,20 @@ static mstr pipe_exec_fused_repl_run_(mstr cur, const mstr_xf_op *ops, unsigned 
         s->done = (s->fl == 0u || (s->fl == s->tl && memcmp(s->fp, s->tp, s->fl) == 0));
     }
     ctx.emit = 1;
+    ctx.trim_leading_done = 0;
+    ctx.pending_ws = 0u;
     ctx.out_buf = d;
     ctx.out_pos = 0u;
-    pipe_repl_run_pass_(&ctx, sp, sl);
+    pipe_repl_run_pass_tiled_(&ctx, sp, sl, tile_size);
     return out;
+}
+
+static mstr pipe_exec_fused_repl_run_(mstr cur, const mstr_xf_op *ops, unsigned count,
+                                     int trim_left, int trim_right)
+{
+    size_t sl = mstr_len(cur);
+    size_t tile_size = (sl > MSTR_TILE_THRESHOLD_) ? (size_t)MSTR_TILE_64K_ : 0u;
+    return pipe_exec_fused_repl_run_tiled_(cur, ops, count, trim_left, trim_right, tile_size);
 }
 
 mstr mstr_pipe_flush_(mstr_pipe_t *p)
@@ -4697,7 +4852,14 @@ mstr mstr_pipe_flush_(mstr_pipe_t *p)
                 end++;
             }
             if (has_multi && end - idx >= 2u) {
-                cur = pipe_exec_fused_repl_run_(cur, &p->ops[idx], end - idx);
+                unsigned repl_end = end;
+                int tl = 0, tr = 0;
+                while (end < nops && p->ops[end].kind == MSTR_XF_TRIM_) {
+                    tl |= p->ops[end].a;
+                    tr |= p->ops[end].b;
+                    end++;
+                }
+                cur = pipe_exec_fused_repl_run_(cur, &p->ops[idx], repl_end - idx, tl, tr);
                 idx = end;
             } else if (pipe_op_is_fusible_(op->kind)) {
                 end = idx + 1u;
@@ -4878,5 +5040,36 @@ mstr mstr_test_trim_case_replace_1b_scalar_(mstr s, mstr_ascii_case mode, mstr f
     if (first) memcpy(d, sp + b, first);
     trim_case_replace_1b_apply_scalar_(sp + b + first, d + first, n - first, mode, f, t);
     return r;
+}
+void mstr_test_u8_tiled_(const char *p, size_t len, size_t tile_size, int *out_valid, size_t *out_count)
+{
+    u8_tile_state_ st;
+    size_t off;
+    u8_tile_init_(&st);
+    if (tile_size == 0u) {
+        u8_tile_feed_(&st, p, len);
+    } else {
+        for (off = 0u; off < len; off += tile_size) {
+            size_t chunk = (len - off < tile_size) ? (len - off) : tile_size;
+            u8_tile_feed_(&st, p + off, chunk);
+        }
+    }
+    u8_tile_finish_(&st);
+    *out_valid = st.valid;
+    *out_count = st.count;
+}
+mstr mstr_test_pipe_repl_tiled_(mstr s, const mstr *froms, const mstr *tos, const int *alls,
+                                 unsigned count, int trim_left, int trim_right, size_t tile_size)
+{
+    mstr_xf_op ops[MSTR_PIPE_MAX_];
+    unsigned i;
+    for (i = 0u; i < count; i++) {
+        memset(&ops[i], 0, sizeof ops[i]);
+        ops[i].kind = MSTR_XF_REPL_;
+        ops[i].a = alls[i];
+        ops[i].s0 = froms[i];
+        ops[i].s1 = tos[i];
+    }
+    return pipe_exec_fused_repl_run_tiled_(s, ops, count, trim_left, trim_right, tile_size);
 }
 #endif

@@ -913,6 +913,51 @@ static void test_pipe_chained_replace(void)
             if (mstr_state(&fused) == MSTR_REGION) CHECK(is_nul_term(fused));
         }
     }
+
+    /* 3. Chained replacement + trailing trim and >256KB tiled execution */
+    mstr_scope {
+        mstr_pipe_t p = mstr_pipe_begin_(S("xx  hello  yy"));
+        (void)mstr_pipe_push_repl_(&p, S("xx"), S(" "), 1);
+        (void)mstr_pipe_push_repl_(&p, S("yy"), S("\t"), 1);
+        (void)mstr_pipe_push_trim_(&p, 1, 1);
+        CHECK(mstr_eq(mstr_pipe_end_(&p), S("hello")));
+    }
+    mstr_scope {
+        /* No-op replacement + trailing trim: zero-alloc slice */
+        mstr in = mstr_repeat(S(" "), 30);
+        in = mstr_cat(in, mstr_cat(S("payload"), mstr_repeat(S("\t"), 30)));
+        size_t before = mstr_debug_arena_used_();
+        mstr_pipe_t p = mstr_pipe_begin_(in);
+        (void)mstr_pipe_push_repl_(&p, S("missing1"), S("x"), 1);
+        (void)mstr_pipe_push_repl_(&p, S("missing2"), S("y"), 1);
+        (void)mstr_pipe_push_trim_(&p, 1, 1);
+        mstr res = mstr_pipe_end_(&p);
+        CHECK(mstr_eq(res, S("payload")));
+        CHECK(mstr_debug_arena_used_() == before);
+    }
+    mstr_scope {
+        /* >256KB input crossing 64KB tile boundaries with first-match + multi-byte + trim */
+        size_t n = 300000u;
+        char *raw = (char *)malloc(n);
+        CHECK(raw != NULL);
+        if (raw) {
+            memset(raw, 'a', n);
+            memset(raw, ' ', 100u);
+            memset(raw + n - 100u, '\t', 100u);
+            memcpy(raw + 65536u - 3u, "PAT_64K", 7u);
+            memcpy(raw + 131072u - 2u, "ONCE_", 5u);
+            memcpy(raw + 262144u - 1u, "ONCE_", 5u);
+            mstr in = mstr_from_n(raw, n);
+            mstr exp = mstr_trim(mstr_replace(mstr_replace_all(in, S("PAT_64K"), S("[64K]")), S("ONCE_"), S("[1ST]")));
+            mstr_pipe_t p = mstr_pipe_begin_(in);
+            (void)mstr_pipe_push_repl_(&p, S("PAT_64K"), S("[64K]"), 1);
+            (void)mstr_pipe_push_repl_(&p, S("ONCE_"), S("[1ST]"), 0);
+            (void)mstr_pipe_push_trim_(&p, 1, 1);
+            mstr got = mstr_pipe_end_(&p);
+            CHECK(mstr_eq(got, exp));
+            free(raw);
+        }
+    }
 }
 
 int main(void)

@@ -53,6 +53,9 @@ extern size_t mstr_test_raw_find_(const char *h, size_t hl, const char *n, size_
 extern size_t mstr_test_raw_rfind_scalar_(const char *h, size_t hl, const char *n, size_t nl);
 extern size_t mstr_test_raw_rfind_(const char *h, size_t hl, const char *n, size_t nl);
 extern mstr mstr_test_trim_case_replace_1b_scalar_(mstr s, mstr_ascii_case mode, mstr from, mstr to);
+extern void mstr_test_u8_tiled_(const char *p, size_t len, size_t tile_size, int *out_valid, size_t *out_count);
+extern mstr mstr_test_pipe_repl_tiled_(mstr s, const mstr *froms, const mstr *tos, const int *alls,
+                                        unsigned count, int trim_left, int trim_right, size_t tile_size);
 
 static int g_run, g_fail;
 
@@ -1494,6 +1497,139 @@ static void test_utf8_crossing_block_boundaries(void)
     }
 }
 
+static void test_split_annotations_tiling_boundaries(void)
+{
+    static const size_t tiles[3] = { 16384u, 32768u, 65536u };
+    size_t ti;
+
+    for (ti = 0u; ti < 3u; ti++) {
+        size_t tile = tiles[ti];
+        size_t total = tile * 2u + 512u;
+        char *buf = (char *)malloc(total);
+        CHECK(buf != NULL);
+        if (!buf) continue;
+
+        /* 1. Leading whitespace & pending trailing whitespace across tile boundaries */
+        {
+            static const char ws[6] = { ' ', '\t', '\n', '\r', '\v', '\f' };
+            size_t i;
+            for (i = 0u; i < tile + 128u; i++) buf[i] = ws[i % 6u];
+            memcpy(buf + tile + 128u, "CORE_ab", 7u);
+            for (i = tile + 135u; i < total; i++) buf[i] = ws[i % 6u];
+            mstr_scope {
+                mstr s = mstr_from_n(buf, total);
+                mstr froms[2] = { S("ab"), S("CORE") };
+                mstr tos[2]   = { S("XY"), S("HEAD") };
+                int alls[2]   = { 1, 1 };
+                mstr r = mstr_test_pipe_repl_tiled_(s, froms, tos, alls, 2u, 1, 1, tile);
+                CHECK(mstr_eq(r, S("HEAD_XY")));
+            }
+
+            /* Internal whitespace spanning a tile boundary must be preserved, not trimmed */
+            memset(buf, 'a', total);
+            for (i = tile - 16u; i < tile + 16u; i++) buf[i] = ws[i % 6u];
+            buf[0] = ' ';
+            buf[total - 1u] = '\t';
+            mstr_scope {
+                mstr s = mstr_from_n(buf, total);
+                mstr froms[2] = { S("aa"), S("b") };
+                mstr tos[2]   = { S("b"), S("B") };
+                int alls[2]   = { 1, 1 };
+                mstr exp = mstr_trim(mstr_replace_all(mstr_replace_all(s, S("aa"), S("b")), S("b"), S("B")));
+                mstr got = mstr_test_pipe_repl_tiled_(s, froms, tos, alls, 2u, 1, 1, tile);
+                CHECK(mstr_eq(got, exp));
+            }
+        }
+
+        /* 2. Partial replacement suffixes & multi-byte patterns crossing tile boundaries */
+        {
+            static const size_t pat_lens[3] = { 5u, 17u, 64u };
+            size_t pi;
+            for (pi = 0u; pi < 3u; pi++) {
+                size_t fl = pat_lens[pi];
+                size_t off;
+                char *pat = (char *)malloc(fl);
+                CHECK(pat != NULL);
+                if (!pat) continue;
+                for (off = 0u; off < fl; off++) pat[off] = (char)('A' + (off % 23u));
+                for (off = 1u; off < fl; off += (fl > 16u ? 15u : 1u)) {
+                    memset(buf, 'z', total);
+                    memcpy(buf + tile - off, pat, fl);
+                    mstr_scope {
+                        mstr s = mstr_from_n(buf, total);
+                        mstr p0 = mstr_from_n(pat, fl);
+                        mstr froms[2] = { p0, S("z[HIT]z") };
+                        mstr tos[2]   = { S("[HIT]"), S("!") };
+                        int alls[2]   = { 1, 1 };
+                        mstr exp = mstr_replace_all(mstr_replace_all(s, p0, S("[HIT]")), S("z[HIT]z"), S("!"));
+                        mstr got = mstr_test_pipe_repl_tiled_(s, froms, tos, alls, 2u, 0, 0, tile);
+                        CHECK(mstr_eq(got, exp));
+                    }
+                }
+                free(pat);
+            }
+        }
+
+        /* 3. First-match state (all == 0) preserved across tile boundaries */
+        {
+            mstr_scope {
+                mstr froms[2] = { S("NEEDLE"), S("z") };
+                mstr tos[2]   = { S("FOUND"), S("z") };
+                int alls[2]   = { 0, 1 };
+                /* Case A: match before boundary, second match straddling boundary must be ignored */
+                memset(buf, 'z', total);
+                memcpy(buf + 100u, "NEEDLE", 6u);
+                memcpy(buf + tile - 3u, "NEEDLE", 6u);
+                memcpy(buf + tile + 100u, "NEEDLE", 6u);
+                mstr sA = mstr_from_n(buf, total);
+                mstr expA = mstr_replace(sA, S("NEEDLE"), S("FOUND"));
+                mstr gotA = mstr_test_pipe_repl_tiled_(sA, froms, tos, alls, 2u, 0, 0, tile);
+                CHECK(mstr_eq(gotA, expA));
+
+                /* Case B: first match straddles boundary, third match in next tile must be ignored */
+                memset(buf, 'z', total);
+                memcpy(buf + tile - 2u, "NEEDLE", 6u);
+                memcpy(buf + tile + 200u, "NEEDLE", 6u);
+                mstr sB = mstr_from_n(buf, total);
+                mstr expB = mstr_replace(sB, S("NEEDLE"), S("FOUND"));
+                mstr gotB = mstr_test_pipe_repl_tiled_(sB, froms, tos, alls, 2u, 0, 0, tile);
+                CHECK(mstr_eq(gotB, expB));
+            }
+        }
+
+        /* 4. UTF-8 up to 3 trailing bytes preserved across tile boundaries */
+        {
+            static const char *seqs[3] = { "\xC3\xA9", "\xE2\x82\xAC", "\xF0\x9F\x98\x80" };
+            static const size_t slens[3] = { 2u, 3u, 4u };
+            size_t si, off;
+            for (si = 0u; si < 3u; si++) {
+                size_t sl = slens[si];
+                for (off = 1u; off < sl; off++) {
+                    int tv = 0, rv = 0;
+                    size_t tc = 0u, rc = 0u;
+                    memset(buf, 'a', total);
+                    memcpy(buf + tile - off, seqs[si], sl);
+                    mstr_test_u8_tiled_(buf, total, tile, &tv, &tc);
+                    rv = mstr_test_u8_valid_scalar_(buf, total);
+                    rc = mstr_test_u8_count_scalar_(buf, total);
+                    CHECK(tv == rv && tv == 1);
+                    CHECK(tc == rc && tc == total - sl + 1u);
+
+                    /* Ill-formed continuation byte across tile boundary */
+                    buf[tile] = 'X';
+                    mstr_test_u8_tiled_(buf, total, tile, &tv, &tc);
+                    rv = mstr_test_u8_valid_scalar_(buf, total);
+                    rc = mstr_test_u8_count_scalar_(buf, total);
+                    CHECK(tv == rv && tv == 0);
+                    CHECK(tc == rc);
+                }
+            }
+        }
+
+        free(buf);
+    }
+}
+
 int main(void)
 {
     test_bit_helpers();
@@ -1513,6 +1649,7 @@ int main(void)
     test_large_boundaries_16k_32k_64k();
     test_multibyte_replace_and_overlap_tile_boundaries();
     test_utf8_crossing_block_boundaries();
+    test_split_annotations_tiling_boundaries();
     printf("simd_enabled=%d little_endian=%d: %d checks, %d failed\n",
            mstr_test_simd_enabled_(), mstr_test_little_endian_(), g_run, g_fail);
     return g_fail != 0;
