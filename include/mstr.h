@@ -464,6 +464,23 @@ int mstr_csv_next_(mstr *tok, mstr *it);
 mstr *mstr_split_quoted(mstr s, char delim, char quote, char escape, size_t *count);
 mstr mstr_unescape(mstr field, char quote, char escape);
 
+/* On-demand delimiter index: stores compact delimiter offsets in the current
+ * scope (uint32_t for len <= UINT32_MAX, size_t fallback above) and
+ * materializes individual tokens on demand in O(1) without allocating unused
+ * fields. */
+typedef struct mstr_delim_index {
+    mstr s;
+    const void *offs;
+    size_t count;
+    size_t delim_len;
+    int wide;
+} mstr_delim_index;
+
+mstr_delim_index mstr_delim_index_build(mstr s, mstr delim);
+static inline size_t mstr_delim_index_count(const mstr_delim_index *idx) { return idx->count; }
+mstr mstr_delim_index_at_(const mstr_delim_index *idx, size_t i, const char *file, int line);
+#define mstr_delim_index_at(idx, i) mstr_delim_index_at_((idx), (i), MSTR_LOC_)
+
 /* C interop 
  * SSO -> inline buffer (valid as long as *s); REGION/STATIC -> ptr; VIEW -> ptr
  * if the next byte is '\0', else a NUL-terminated copy in the current scope.

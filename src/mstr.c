@@ -2695,6 +2695,105 @@ mstr *mstr_split(mstr s, mstr delim, size_t *count)
     return out;
 }
 
+static mstr_delim_index delim_index_build_with_limit_(mstr s, mstr delim, size_t u32_limit)
+{
+    size_t n = mstr_len_p_(&s);
+    size_t dl = mstr_len_p_(&delim);
+    const char *p = iter_raw_ptr_(&s);
+    mstr_delim_index idx;
+    size_t stack_offs[SPLIT_STACK_CAP];
+    size_t *offs = stack_offs;
+    size_t cap = SPLIT_STACK_CAP, k = 0u, i;
+
+    idx.s = s;
+    idx.offs = 0;
+    idx.delim_len = dl;
+    idx.wide = (n > u32_limit) ? 1 : 0;
+
+    if (dl == 0u || n == 0u) {
+        idx.count = 1u;
+        return idx;
+    }
+
+    if (dl == 1u) {
+        unsigned char ch = (unsigned char)iter_raw_ptr_(&delim)[0];
+        size_t scan = 0u;
+        if (n >= MSTR_SIMD_MIN_LEN) {
+            while (n - scan >= 64u) {
+                uint64_t m = iter_mask64_(p + scan, ch);
+                while (m != 0u) {
+                    unsigned tz = iter_ctz64_(m);
+                    m &= m - 1u;
+                    if (k == cap) offs = split_grow_(offs, &cap, stack_offs);
+                    offs[k++] = scan + tz;
+                }
+                scan += 64u;
+            }
+        }
+        for (; scan < n; scan++) {
+            if ((unsigned char)p[scan] == ch) {
+                if (k == cap) offs = split_grow_(offs, &cap, stack_offs);
+                offs[k++] = scan;
+            }
+        }
+    } else {
+        const char *dp = iter_raw_ptr_(&delim);
+        size_t pos = 0u;
+        while (n - pos >= dl) {
+            size_t found = raw_find(p + pos, n - pos, dp, dl);
+            if (found == MSTR_NPOS) break;
+            if (k == cap) offs = split_grow_(offs, &cap, stack_offs);
+            offs[k++] = pos + found;
+            pos += found + dl;
+        }
+    }
+
+    idx.count = add_(k, 1u);
+    if (k > 0u) {
+        if (!idx.wide) {
+            uint32_t *u32 = (uint32_t *)mstr_scope_alloc(mul_(k, sizeof(uint32_t)));
+            for (i = 0u; i < k; i++) u32[i] = (uint32_t)offs[i];
+            idx.offs = u32;
+        } else {
+            size_t *sz = (size_t *)mstr_scope_alloc(mul_(k, sizeof(size_t)));
+            memcpy(sz, offs, k * sizeof(size_t));
+            idx.offs = sz;
+        }
+    }
+    if (offs != stack_offs) mm_free(offs);
+    return idx;
+}
+
+mstr_delim_index mstr_delim_index_build(mstr s, mstr delim)
+{
+    return delim_index_build_with_limit_(s, delim, (size_t)UINT32_MAX);
+}
+
+mstr mstr_delim_index_at_(const mstr_delim_index *idx, size_t i, const char *file, int line)
+{
+    size_t n, start, end;
+#ifdef MSTR_CHECKED
+    if (!idx) mstr_fail_(file, line, "mstr_delim_index_at: null pointer");
+#endif
+    MSTR_VALIDATE_(&idx->s);
+    if (i >= idx->count) mstr_fail_(file, line, "mstr_delim_index_at: index out of bounds");
+    n = mstr_len_p_(&idx->s);
+    if (i == 0u) {
+        start = 0u;
+    } else {
+        size_t prev = idx->wide ? ((const size_t *)idx->offs)[i - 1u]
+                                : (size_t)((const uint32_t *)idx->offs)[i - 1u];
+        start = prev + idx->delim_len;
+    }
+    if (i + 1u == idx->count) {
+        end = n;
+    } else {
+        end = idx->wide ? ((const size_t *)idx->offs)[i]
+                        : (size_t)((const uint32_t *)idx->offs)[i];
+    }
+    return mstr_sub_(&idx->s, start, end - start);
+}
+
 enum {
     CSET_EMPTY_ = 0,
     CSET_ONE_ = 1,
@@ -6428,4 +6527,8 @@ uint64_t mstr_test_odd_backslash64_(uint64_t bs, uint64_t *prev_escaped)
 }
 uint64_t mstr_test_prefix_xor64_swar_(uint64_t x) { return prefix_xor64_swar_(x); }
 uint64_t mstr_test_prefix_xor64_(uint64_t x) { return prefix_xor64_(x); }
+mstr_delim_index mstr_test_delim_index_build_limit_(mstr s, mstr delim, size_t u32_limit)
+{
+    return delim_index_build_with_limit_(s, delim, u32_limit);
+}
 #endif

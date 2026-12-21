@@ -62,6 +62,7 @@ extern mstr mstr_test_trim_chars_scalar_(mstr s, mstr chars);
 extern uint64_t mstr_test_odd_backslash64_(uint64_t bs, uint64_t *prev_escaped);
 extern uint64_t mstr_test_prefix_xor64_swar_(uint64_t x);
 extern uint64_t mstr_test_prefix_xor64_(uint64_t x);
+extern mstr_delim_index mstr_test_delim_index_build_limit_(mstr s, mstr delim, size_t u32_limit);
 
 static int g_run, g_fail;
 
@@ -1849,6 +1850,58 @@ static void test_csv_and_quoted(void)
     }
 }
 
+static void test_delim_index(void)
+{
+    /* 1. Empty input, empty delimiter, and no-match: 0 arena bytes */
+    mstr_scope {
+        size_t before = mstr_debug_arena_used_();
+        mstr_delim_index idx1 = mstr_delim_index_build(S(""), S(","));
+        mstr_delim_index idx2 = mstr_delim_index_build(S("hello"), S(""));
+        mstr_delim_index idx3 = mstr_delim_index_build(S("hello world"), S(","));
+        CHECK(mstr_delim_index_count(&idx1) == 1u && mstr_is_empty(mstr_delim_index_at(&idx1, 0u)));
+        CHECK(mstr_delim_index_count(&idx2) == 1u && mstr_eq(mstr_delim_index_at(&idx2, 0u), S("hello")));
+        CHECK(mstr_delim_index_count(&idx3) == 1u && mstr_eq(mstr_delim_index_at(&idx3, 0u), S("hello world")));
+        CHECK(mstr_debug_arena_used_() == before);
+    }
+
+    /* 2. Large token counts (50,000 tokens): exact match with mstr_split and 0-alloc lookups */
+    mstr_scope {
+        mstr big_csv = mstr_repeat(S("a,bb,ccc,dddd,"), 12500u); /* 50,000 delimiters -> 50,001 tokens */
+        size_t before = mstr_debug_arena_used_();
+        mstr_delim_index idx = mstr_delim_index_build(big_csv, S(","));
+        size_t idx_bytes = mstr_debug_arena_used_() - before;
+        size_t after_build = mstr_debug_arena_used_();
+        CHECK(idx.wide == 0);
+        CHECK(mstr_delim_index_count(&idx) == 50001u);
+        CHECK(idx_bytes <= 50000u * sizeof(uint32_t) + 16u);
+        CHECK(mstr_eq(mstr_delim_index_at(&idx, 0u), S("a")));
+        CHECK(mstr_eq(mstr_delim_index_at(&idx, 1u), S("bb")));
+        CHECK(mstr_eq(mstr_delim_index_at(&idx, 2u), S("ccc")));
+        CHECK(mstr_eq(mstr_delim_index_at(&idx, 3u), S("dddd")));
+        CHECK(mstr_eq(mstr_delim_index_at(&idx, 49999u), S("dddd")));
+        CHECK(mstr_is_empty(mstr_delim_index_at(&idx, 50000u)));
+        CHECK(mstr_debug_arena_used_() == after_build); /* lookups do not allocate */
+    }
+
+    /* 3. Offset boundaries: uint32_t (len <= limit) vs size_t fallback (len > limit), multi-byte delim */
+    mstr_scope {
+        mstr s64 = mstr_repeat(S("ab::cd::"), 8u); /* 64 bytes */
+        mstr s65 = mstr_cat(s64, S("Z"));         /* 65 bytes */
+        mstr_delim_index idx_u32 = mstr_test_delim_index_build_limit_(s64, S("::"), 64u);
+        mstr_delim_index idx_sz  = mstr_test_delim_index_build_limit_(s65, S("::"), 64u);
+        size_t k;
+        CHECK(idx_u32.wide == 0 && mstr_delim_index_count(&idx_u32) == 17u);
+        CHECK(idx_sz.wide == 1 && mstr_delim_index_count(&idx_sz) == 17u);
+        for (k = 0u; k < 16u; k++) {
+            mstr exp = (k & 1u) ? S("cd") : S("ab");
+            CHECK(mstr_eq(mstr_delim_index_at(&idx_u32, k), exp));
+            CHECK(mstr_eq(mstr_delim_index_at(&idx_sz, k), exp));
+        }
+        CHECK(mstr_is_empty(mstr_delim_index_at(&idx_u32, 16u)));
+        CHECK(mstr_eq(mstr_delim_index_at(&idx_sz, 16u), S("Z")));
+    }
+}
+
 int main(void)
 {
     test_bit_helpers();
@@ -1871,6 +1924,7 @@ int main(void)
     test_split_annotations_tiling_boundaries();
     test_cset_simd();
     test_csv_and_quoted();
+    test_delim_index();
     printf("simd_enabled=%d little_endian=%d: %d checks, %d failed\n",
            mstr_test_simd_enabled_(), mstr_test_little_endian_(), g_run, g_fail);
     return g_fail != 0;
