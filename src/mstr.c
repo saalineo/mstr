@@ -1682,13 +1682,6 @@ int mstr_cmp(mstr a, mstr b)
     return mstr_cmp_p(&a, &b);
 }
 
-static inline size_t lcp_scalar_(const char *pa, const char *pb, size_t min_len)
-{
-    size_t i = 0;
-    while (i < min_len && pa[i] == pb[i]) i++;
-    return i;
-}
-
 static inline size_t lcp_bytes_(const char *pa, const char *pb, size_t min_len)
 {
     if (min_len == 0 || pa == pb) return min_len;
@@ -2834,6 +2827,148 @@ mstr mstr_delim_index_at_(const mstr_delim_index *idx, size_t i, const char *fil
                         : (size_t)((const uint32_t *)idx->offs)[i];
     }
     return mstr_sub_(&idx->s, start, end - start);
+}
+
+static inline uint16_t hash16_bytes_(const char *p, size_t len)
+{
+    uint64_t h = 0xcbf29ce484222325ull ^ (uint64_t)len;
+    size_t i = 0;
+    while (len - i >= 8u) {
+        h = (h ^ swar_load64_(p + i)) * 0x100000001b3ull;
+        i += 8u;
+    }
+    for (; i < len; i++) {
+        h = (h ^ (unsigned char)p[i]) * 0x100000001b3ull;
+    }
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdull;
+    h ^= h >> 33;
+    return (uint16_t)(h ^ (h >> 16));
+}
+
+mstr_set16 mstr_set16_build(const mstr *items, size_t n)
+{
+    mstr uniq[16];
+    uint16_t htmp[16];
+    size_t count = 0u, i, j;
+    mstr_set16 set;
+
+    if (n > 0u && !items) mstr_fail_(0, 0, "mstr_set16_build: null items");
+    for (i = 0u; i < n; i++) {
+        uint16_t h = hash16_bytes_(mstr_ptr(&items[i]), mstr_len_p_(&items[i]));
+        int dup = 0;
+        for (j = 0u; j < count; j++) {
+            if (htmp[j] == h && mstr_eq_p(&uniq[j], &items[i])) {
+                dup = 1;
+                break;
+            }
+        }
+        if (!dup) {
+            if (count == 16u) mstr_fail_(0, 0, "mstr_set16_build: exceeds 16 distinct items");
+            uniq[count] = items[i];
+            htmp[count] = h;
+            count++;
+        }
+    }
+
+    set.count = count;
+    if (count == 0u) {
+        set.hashes = 0;
+        set.items = 0;
+        return set;
+    }
+    {
+        uint16_t *hbuf = (uint16_t *)mstr_scope_alloc(mul_(count, sizeof(uint16_t)));
+        mstr *ibuf = (mstr *)mstr_scope_alloc(mul_(count, sizeof(mstr)));
+        memcpy(hbuf, htmp, count * sizeof(uint16_t));
+        memcpy(ibuf, uniq, count * sizeof(mstr));
+        set.hashes = hbuf;
+        set.items = ibuf;
+    }
+    return set;
+}
+
+size_t mstr_lookup(const mstr_set16 *set, mstr key)
+{
+    size_t count, i = 0u;
+    const uint16_t *hashes;
+    const mstr *items;
+    uint16_t kh;
+
+#ifdef MSTR_CHECKED
+    if (!set) mstr_fail_(0, 0, "mstr_lookup: null set");
+#endif
+    count = set->count;
+    if (count == 0u) {
+        (void)mstr_len_p_(&key);
+        return MSTR_NPOS;
+    }
+    hashes = set->hashes;
+    items = set->items;
+    kh = hash16_bytes_(mstr_ptr(&key), mstr_len_p_(&key));
+
+#if MSTR_SIMD_AVX2
+    if (count == 16u) {
+        __m256i vh = _mm256_loadu_si256((const __m256i *)hashes);
+        __m256i vk = _mm256_set1_epi16((short)kh);
+        uint32_t mask = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi16(vh, vk)) & 0x55555555u;
+        while (mask != 0u) {
+            unsigned idx = iter_ctz32_(mask) >> 1;
+            mask &= mask - 1u;
+            if (mstr_eq_p(&items[idx], &key)) return idx;
+        }
+        return MSTR_NPOS;
+    }
+#endif
+#if MSTR_SIMD_AVX2 || MSTR_SIMD_SSE2
+    while (count - i >= 8u) {
+        __m128i vh = _mm_loadu_si128((const __m128i *)(hashes + i));
+        __m128i vk = _mm_set1_epi16((short)kh);
+        uint32_t mask = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi16(vh, vk)) & 0x5555u;
+        while (mask != 0u) {
+            size_t idx = i + (size_t)(iter_ctz32_(mask) >> 1);
+            mask &= mask - 1u;
+            if (mstr_eq_p(&items[idx], &key)) return idx;
+        }
+        i += 8u;
+    }
+#elif MSTR_SIMD_NEON
+    while (count - i >= 8u) {
+        uint16x8_t cmp = vceqq_u16(vld1q_u16(hashes + i), vdupq_n_u16(kh));
+        uint8x8_t packed = vshrn_n_u16(cmp, 8);
+        uint64_t m = vget_lane_u64(vreinterpret_u64_u8(packed), 0);
+        while (m != 0u) {
+            unsigned tz = iter_ctz64_(m);
+            size_t idx = i + (size_t)(tz >> 3);
+            m &= ~(0xFFull << (tz & ~7u));
+            if (mstr_eq_p(&items[idx], &key)) return idx;
+        }
+        i += 8u;
+    }
+#endif
+
+#if MSTR_LITTLE_ENDIAN_
+    {
+        uint64_t splat = (uint64_t)kh * 0x0001000100010001ull;
+        while (count - i >= 4u) {
+            uint64_t w = swar_load64_((const char *)(hashes + i));
+            uint64_t x = w ^ splat;
+            uint64_t m = ((x & 0x7FFF7FFF7FFF7FFFull) + 0x7FFF7FFF7FFF7FFFull) | x;
+            uint64_t eq = ~m & 0x8000800080008000ull;
+            while (eq != 0u) {
+                size_t idx = i + (size_t)(iter_ctz64_(eq) >> 4);
+                eq &= eq - 1u;
+                if (mstr_eq_p(&items[idx], &key)) return idx;
+            }
+            i += 4u;
+        }
+    }
+#endif
+
+    for (; i < count; i++) {
+        if (hashes[i] == kh && mstr_eq_p(&items[i], &key)) return i;
+    }
+    return MSTR_NPOS;
 }
 
 enum {
@@ -6903,6 +7038,14 @@ mstr_delim_index mstr_test_delim_index_build_limit_(mstr s, mstr delim, size_t u
 size_t mstr_test_lcp_scalar_(mstr a, mstr b)
 {
     size_t la = mstr_len(a), lb = mstr_len(b);
-    return lcp_scalar_(mstr_ptr(&a), mstr_ptr(&b), la < lb ? la : lb);
+    size_t min_len = la < lb ? la : lb;
+    const char *pa = mstr_ptr(&a), *pb = mstr_ptr(&b);
+    size_t i = 0;
+    while (i < min_len && pa[i] == pb[i]) i++;
+    return i;
+}
+uint16_t mstr_test_hash16_(mstr s)
+{
+    return hash16_bytes_(mstr_ptr(&s), mstr_len(s));
 }
 #endif

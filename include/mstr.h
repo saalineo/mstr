@@ -483,6 +483,20 @@ static inline size_t mstr_delim_index_count(const mstr_delim_index *idx) { retur
 mstr mstr_delim_index_at_(const mstr_delim_index *idx, size_t i, const char *file, int line);
 #define mstr_delim_index_at(idx, i) mstr_delim_index_at_((idx), (i), MSTR_LOC_)
 
+/* Small immutable string set (at most 16 distinct items).
+ * Stores exact-sized arrays of 16-bit hashes and mstr items in the current
+ * scope so mstr_lookup filters mismatches in parallel before dereferencing
+ * string data. */
+typedef struct mstr_set16 {
+    const uint16_t *hashes;
+    const mstr *items;
+    size_t count;
+} mstr_set16;
+
+mstr_set16 mstr_set16_build(const mstr *items, size_t n);
+static inline size_t mstr_set16_count(const mstr_set16 *set) { return set->count; }
+size_t mstr_lookup(const mstr_set16 *set, mstr key); /* index in [0, count) or MSTR_NPOS */
+
 /* C interop 
  * SSO -> inline buffer (valid as long as *s); REGION/STATIC -> ptr; VIEW -> ptr
  * if the next byte is '\0', else a NUL-terminated copy in the current scope.

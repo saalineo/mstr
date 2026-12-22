@@ -1525,6 +1525,100 @@ static size_t w16_unaligned_swar(long iters)
     return acc;
 }
 
+/* W17: mstr_set16 lookup (ordinary string-array scan vs mstr_lookup) */
+static mstr g_w17_sso_items[16];
+static mstr g_w17_long_items[16];
+static mstr g_w17_sso_hit[W3_N], g_w17_sso_miss[W3_N];
+static mstr g_w17_long_hit[W3_N], g_w17_long_miss[W3_N];
+static mstr_set16 g_w17_sso_set, g_w17_long_set;
+
+static size_t w17_array_lookup_ref(const mstr *items, size_t n, mstr key)
+{
+    size_t i;
+    for (i = 0u; i < n; i++) {
+        if (mstr_eq_p(&items[i], &key)) return i;
+    }
+    return MSTR_NPOS;
+}
+
+static void build_w17(void)
+{
+    int i;
+    for (i = 0; i < 16; i++) {
+        char sbuf[24], lbuf[64];
+        int sn = snprintf(sbuf, sizeof sbuf, "sso-key-prefix-%02d", i);
+        g_w17_sso_items[i] = mstr_from_n(sbuf, (size_t)sn);
+
+        memset(lbuf, 'P', 56);
+        snprintf(lbuf + 56, 8, "-%02d-end", i);
+        g_w17_long_items[i] = mstr_from_n(lbuf, 63);
+    }
+    g_w17_sso_set = mstr_set16_build(g_w17_sso_items, 16);
+    g_w17_long_set = mstr_set16_build(g_w17_long_items, 16);
+
+    for (i = 0; i < W3_N; i++) {
+        char sbuf[24], lbuf[64];
+        int sn;
+        g_w17_sso_hit[i] = g_w17_sso_items[i & 15];
+        sn = snprintf(sbuf, sizeof sbuf, "sso-key-prefix-X%02d", i & 15);
+        g_w17_sso_miss[i] = mstr_from_n(sbuf, (size_t)sn);
+
+        g_w17_long_hit[i] = g_w17_long_items[i & 15];
+        memset(lbuf, 'P', 56);
+        snprintf(lbuf + 56, 8, "-X%02d-no", i & 15);
+        g_w17_long_miss[i] = mstr_from_n(lbuf, 63);
+    }
+}
+
+static size_t w17_sso_hit_arr(long iters)
+{
+    size_t acc = 0; long i;
+    for (i = 0; i < iters; i++) acc += w17_array_lookup_ref(g_w17_sso_items, 16, g_w17_sso_hit[i & (W3_N - 1)]);
+    return acc;
+}
+static size_t w17_sso_hit_set(long iters)
+{
+    size_t acc = 0; long i;
+    for (i = 0; i < iters; i++) acc += mstr_lookup(&g_w17_sso_set, g_w17_sso_hit[i & (W3_N - 1)]);
+    return acc;
+}
+static size_t w17_sso_miss_arr(long iters)
+{
+    size_t acc = 0; long i;
+    for (i = 0; i < iters; i++) acc += (w17_array_lookup_ref(g_w17_sso_items, 16, g_w17_sso_miss[i & (W3_N - 1)]) != MSTR_NPOS);
+    return acc;
+}
+static size_t w17_sso_miss_set(long iters)
+{
+    size_t acc = 0; long i;
+    for (i = 0; i < iters; i++) acc += (mstr_lookup(&g_w17_sso_set, g_w17_sso_miss[i & (W3_N - 1)]) != MSTR_NPOS);
+    return acc;
+}
+static size_t w17_long_hit_arr(long iters)
+{
+    size_t acc = 0; long i;
+    for (i = 0; i < iters; i++) acc += w17_array_lookup_ref(g_w17_long_items, 16, g_w17_long_hit[i & (W3_N - 1)]);
+    return acc;
+}
+static size_t w17_long_hit_set(long iters)
+{
+    size_t acc = 0; long i;
+    for (i = 0; i < iters; i++) acc += mstr_lookup(&g_w17_long_set, g_w17_long_hit[i & (W3_N - 1)]);
+    return acc;
+}
+static size_t w17_long_miss_arr(long iters)
+{
+    size_t acc = 0; long i;
+    for (i = 0; i < iters; i++) acc += (w17_array_lookup_ref(g_w17_long_items, 16, g_w17_long_miss[i & (W3_N - 1)]) != MSTR_NPOS);
+    return acc;
+}
+static size_t w17_long_miss_set(long iters)
+{
+    size_t acc = 0; long i;
+    for (i = 0; i < iters; i++) acc += (mstr_lookup(&g_w17_long_set, g_w17_long_miss[i & (W3_N - 1)]) != MSTR_NPOS);
+    return acc;
+}
+
 static row run_w14(const char *name, w14_fn f, long iters)
 {
     row r;
@@ -1881,6 +1975,24 @@ static void print_w16(const w3_row *rows, int n, int md)
     }
 }
 
+static void print_w17(const w3_row *rows, int n, int md)
+{
+    int i;
+    if (md) {
+        printf("\n### W17: mstr_set16 lookup (string-array vs mstr_set16)\n\n"
+               "| workload | array (ns/op) | set16 (ns/op) | speedup |\n|---|---:|---:|---:|\n");
+        for (i = 0; i < n; i++)
+            printf("| %s | %.1f | %.1f | %.2fx |\n", rows[i].name, rows[i].val_ns, rows[i].ptr_ns,
+                   rows[i].val_ns / rows[i].ptr_ns);
+    } else {
+        printf("\nW17: mstr_set16 lookup (string-array vs mstr_set16)\n%-26s %12s %12s %10s\n",
+               "workload", "array ns", "set16 ns", "speedup");
+        for (i = 0; i < n; i++)
+            printf("%-26s %12.1f %12.1f %9.2fx\n", rows[i].name, rows[i].val_ns, rows[i].ptr_ns,
+                   rows[i].val_ns / rows[i].ptr_ns);
+    }
+}
+
 static void print_rows(const char *title, const row *rows, int n, int md, int with_retained)
 {
     int i;
@@ -1906,7 +2018,7 @@ int main(int argc, char **argv)
     char ref[512], got[512];
     size_t rn, gn, i;
     row r1[6], r2[6], r14[4], r15[6];
-    w3_row r3[6], r4[7], r5[6], r6[4], r7[4], r8[4], r9[4], r10[4], r11[4], r12[8], r13[9], r16[4];
+    w3_row r3[6], r4[7], r5[6], r6[4], r7[4], r8[4], r9[4], r10[4], r11[4], r12[8], r13[9], r16[4], r17[4];
     w1_fn f1[6] = {w1_malloc_steps, w1_malloc_fused, w1_sds, w1_mstr_nested, w1_mstr_pipe, w1_mstr_fused};
     w2_fn f2[6] = {w2_mstr_each, w2_mstr_each_prebuilt, w2_mstr_split, w2_sds, w2_malloc_dup, w2_malloc_scan};
 
@@ -1926,6 +2038,7 @@ int main(int argc, char **argv)
     build_w12();
     build_w13();
     build_w16();
+    build_w17();
 
     /* all implementations must agree before anything is timed */
     rn = w1_malloc_fused(W1_IN, ref, sizeof ref);
@@ -2048,6 +2161,11 @@ int main(int argc, char **argv)
     r16[2] = run_w4_n("lcp: 1KB (mismatch @1003)", w16_1k_scalar, w16_1k_swar, 200000);
     r16[3] = run_w4_n("lcp: 256B unaligned (+3)", w16_unaligned_scalar, w16_unaligned_swar, 500000);
     print_w16(r16, 4, md);
+    r17[0] = run_w4("set16: SSO hit (16 items)", w17_sso_hit_arr, w17_sso_hit_set);
+    r17[1] = run_w4("set16: SSO miss (16 items)", w17_sso_miss_arr, w17_sso_miss_set);
+    r17[2] = run_w4("set16: 63B hit (16 items)", w17_long_hit_arr, w17_long_hit_set);
+    r17[3] = run_w4("set16: 63B miss (16 items)", w17_long_miss_arr, w17_long_miss_set);
+    print_w17(r17, 4, md);
     free(g_w12_ooc_buf);
     return g_sink == 0;
 }

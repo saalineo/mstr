@@ -109,6 +109,39 @@ static void test_queries(void)
         CHECK(mstr_lcp_p(&n1, &n2) == 7 && mstr_lcp_p(&n1, &n1) == 8);
     }
 
+    /* mstr_set16 & mstr_lookup: empty sets, duplicates, 16-item limit, embedded NULs */
+    mstr_scope {
+        mstr_set16 empty = mstr_set16_build(0, 0);
+        mstr dup_in[5];
+        mstr nul_in[3];
+        mstr_set16 s_dup, s_nul;
+
+        CHECK(mstr_set16_count(&empty) == 0);
+        CHECK(mstr_lookup(&empty, S("")) == MSTR_NPOS);
+        CHECK(mstr_lookup(&empty, S("alpha")) == MSTR_NPOS);
+
+        dup_in[0] = S("alpha");
+        dup_in[1] = S("beta");
+        dup_in[2] = S("alpha");
+        dup_in[3] = S("gamma");
+        dup_in[4] = S("beta");
+        s_dup = mstr_set16_build(dup_in, 5);
+        CHECK(mstr_set16_count(&s_dup) == 3);
+        CHECK(mstr_lookup(&s_dup, S("alpha")) == 0);
+        CHECK(mstr_lookup(&s_dup, S("beta")) == 1);
+        CHECK(mstr_lookup(&s_dup, S("gamma")) == 2);
+        CHECK(mstr_lookup(&s_dup, S("delta")) == MSTR_NPOS);
+
+        nul_in[0] = mstr_from_n("a\0b", 3);
+        nul_in[1] = mstr_from_n("a\0c", 3);
+        nul_in[2] = mstr_from_n("a\0b", 3);
+        s_nul = mstr_set16_build(nul_in, 3);
+        CHECK(mstr_set16_count(&s_nul) == 2);
+        CHECK(mstr_lookup(&s_nul, mstr_from_n("a\0b", 3)) == 0);
+        CHECK(mstr_lookup(&s_nul, mstr_from_n("a\0c", 3)) == 1);
+        CHECK(mstr_lookup(&s_nul, mstr_from_n("a\0d", 3)) == MSTR_NPOS);
+    }
+
     CHECK(mstr_find(h, S("the")) == 0);
     CHECK(mstr_rfind(h, S("the")) == 31);
     CHECK(mstr_find(h, S("dog")) == 40 && mstr_rfind(h, S("dog")) == 40);

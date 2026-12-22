@@ -64,6 +64,7 @@ extern uint64_t mstr_test_prefix_xor64_swar_(uint64_t x);
 extern uint64_t mstr_test_prefix_xor64_(uint64_t x);
 extern mstr_delim_index mstr_test_delim_index_build_limit_(mstr s, mstr delim, size_t u32_limit);
 extern size_t mstr_test_lcp_scalar_(mstr a, mstr b);
+extern uint16_t mstr_test_hash16_(mstr s);
 
 static int g_run, g_fail;
 
@@ -2116,6 +2117,67 @@ static void test_lcp_differential(void)
     }
 }
 
+static void test_set16_and_collisions(void)
+{
+    mstr_scope {
+        /* Find a deterministic 16-bit hash collision pair */
+        char seen_buf[65536];
+        char key_buf[32];
+        int seen_idx[65536];
+        mstr c1 = mstr_empty(), c2 = mstr_empty();
+        int found_coll = 0;
+        int k;
+
+        memset(seen_buf, 0, sizeof seen_buf);
+        for (k = 0; k < 2000; k++) {
+            int n = snprintf(key_buf, sizeof key_buf, "coll-key-%d", k);
+            mstr s = mstr_from_n(key_buf, (size_t)n);
+            uint16_t h = mstr_test_hash16_(s);
+            if (seen_buf[h]) {
+                int prev_k = seen_idx[h];
+                char prev_buf[32];
+                int pn = snprintf(prev_buf, sizeof prev_buf, "coll-key-%d", prev_k);
+                c1 = mstr_from_n(prev_buf, (size_t)pn);
+                c2 = s;
+                found_coll = 1;
+                break;
+            }
+            seen_buf[h] = 1;
+            seen_idx[h] = k;
+        }
+        CHECK(found_coll == 1);
+        CHECK(mstr_test_hash16_(c1) == mstr_test_hash16_(c2));
+        CHECK(!mstr_eq(c1, c2));
+
+        /* Test collision rejection and collision co-existence across all set sizes 1..16 */
+        for (size_t sz = 1u; sz <= 16u; sz++) {
+            mstr items[16];
+            size_t j;
+            items[0] = c1;
+            for (j = 1u; j < sz; j++) {
+                char b[32];
+                int bn = snprintf(b, sizeof b, "filler-%zu", j);
+                items[j] = mstr_from_n(b, (size_t)bn);
+            }
+            mstr_set16 s1 = mstr_set16_build(items, sz);
+            CHECK(mstr_set16_count(&s1) == sz);
+            CHECK(mstr_lookup(&s1, c1) == 0u);
+            CHECK(mstr_lookup(&s1, c2) == MSTR_NPOS);
+            for (j = 1u; j < sz; j++) {
+                CHECK(mstr_lookup(&s1, items[j]) == j);
+            }
+
+            if (sz >= 2u) {
+                items[sz - 1u] = c2;
+                mstr_set16 s2 = mstr_set16_build(items, sz);
+                CHECK(mstr_set16_count(&s2) == sz);
+                CHECK(mstr_lookup(&s2, c1) == 0u);
+                CHECK(mstr_lookup(&s2, c2) == sz - 1u);
+            }
+        }
+    }
+}
+
 int main(void)
 {
     test_bit_helpers();
@@ -2142,6 +2204,7 @@ int main(void)
     test_u8_sanitize();
     test_utf16_interop();
     test_lcp_differential();
+    test_set16_and_collisions();
     printf("simd_enabled=%d little_endian=%d: %d checks, %d failed\n",
            mstr_test_simd_enabled_(), mstr_test_little_endian_(), g_run, g_fail);
     return g_fail != 0;
