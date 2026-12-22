@@ -263,6 +263,8 @@ static inline int mstr_eq_p(const mstr *a, const mstr *b)
 }
 int mstr_cmp(mstr a, mstr b); /* -1, 0, 1: bytewise then length */
 int mstr_cmp_p(const mstr *a, const mstr *b);
+size_t mstr_lcp(mstr a, mstr b); /* longest common prefix length in bytes */
+size_t mstr_lcp_p(const mstr *a, const mstr *b);
 size_t mstr_find(mstr hay, mstr needle);  /* MSTR_NPOS if absent */
 size_t mstr_find_p(const mstr *hay, const mstr *needle);
 size_t mstr_rfind(mstr hay, mstr needle); /* MSTR_NPOS if absent */

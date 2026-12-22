@@ -1682,6 +1682,48 @@ int mstr_cmp(mstr a, mstr b)
     return mstr_cmp_p(&a, &b);
 }
 
+static inline size_t lcp_scalar_(const char *pa, const char *pb, size_t min_len)
+{
+    size_t i = 0;
+    while (i < min_len && pa[i] == pb[i]) i++;
+    return i;
+}
+
+static inline size_t lcp_bytes_(const char *pa, const char *pb, size_t min_len)
+{
+    if (min_len == 0 || pa == pb) return min_len;
+    {
+        size_t i = 0;
+#if MSTR_LITTLE_ENDIAN_
+        while (min_len - i >= 8u) {
+            uint64_t diff = swar_load64_(pa + i) ^ swar_load64_(pb + i);
+            if (diff != 0) return i + (size_t)(iter_ctz64_(diff) >> 3);
+            i += 8u;
+        }
+#endif
+        while (i < min_len && pa[i] == pb[i]) i++;
+        return i;
+    }
+}
+
+size_t mstr_lcp_p(const mstr *a, const mstr *b)
+{
+#ifdef MSTR_CHECKED
+    if (!a || !b) mstr_fail_(0, 0, "mstr_lcp_p: null pointer");
+#endif
+    if (a == b) return mstr_len_p_(a);
+    {
+        size_t la = mstr_len_p_(a), lb = mstr_len_p_(b);
+        size_t min_len = la < lb ? la : lb;
+        return lcp_bytes_(mstr_ptr(a), mstr_ptr(b), min_len);
+    }
+}
+
+size_t mstr_lcp(mstr a, mstr b)
+{
+    return mstr_lcp_p(&a, &b);
+}
+
 static size_t raw_find_scalar_(const char *h, size_t hl, const char *n, size_t nl)
 {
     size_t i;
@@ -6857,5 +6899,10 @@ uint64_t mstr_test_prefix_xor64_(uint64_t x) { return prefix_xor64_(x); }
 mstr_delim_index mstr_test_delim_index_build_limit_(mstr s, mstr delim, size_t u32_limit)
 {
     return delim_index_build_with_limit_(s, delim, u32_limit);
+}
+size_t mstr_test_lcp_scalar_(mstr a, mstr b)
+{
+    size_t la = mstr_len(a), lb = mstr_len(b);
+    return lcp_scalar_(mstr_ptr(&a), mstr_ptr(&b), la < lb ? la : lb);
 }
 #endif

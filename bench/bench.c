@@ -1427,6 +1427,104 @@ typedef size_t (*w2_fn)(const char *);
 typedef size_t (*w3_fn)(long);
 typedef struct { const char *name; double ns, mallocs, bytes, bumps, bumpbytes, retained; } row;
 
+/* W16: mstr_lcp (scalar byte-by-byte vs 8-byte XOR SWAR) */
+static size_t w16_lcp_scalar_ref(const mstr *a, const mstr *b)
+{
+    size_t la = mstr_len(*a), lb = mstr_len(*b);
+    size_t m = la < lb ? la : lb;
+    const char *pa = mstr_ptr(a), *pb = mstr_ptr(b);
+    size_t i = 0;
+    while (i < m && pa[i] == pb[i]) i++;
+    return i;
+}
+
+static mstr g_w16_sso_a[W3_N], g_w16_sso_b[W3_N];
+static mstr g_w16_64_a[W3_N], g_w16_64_b[W3_N];
+static mstr g_w16_1k_a[W3_N], g_w16_1k_b[W3_N];
+static mstr g_w16_unaligned_a[W3_N], g_w16_unaligned_b[W3_N];
+
+static void build_w16(void)
+{
+    int i;
+    for (i = 0; i < W3_N; i++) {
+        char sa[22], sb[22], la[64], lb[64];
+        char buf_1k_a[1024], buf_1k_b[1024];
+        char buf_ua_a[264], buf_ua_b[264];
+        memset(sa, 'a' + (i & 7), 20);
+        memcpy(sb, sa, 20);
+        sb[17 + (i & 1)] ^= 1;
+        g_w16_sso_a[i] = mstr_from_n(sa, 20);
+        g_w16_sso_b[i] = mstr_from_n(sb, 20);
+
+        memset(la, 'k' + (i & 7), 64);
+        memcpy(lb, la, 64);
+        lb[55 + (i & 7)] ^= 1;
+        g_w16_64_a[i] = mstr_from_n(la, 64);
+        g_w16_64_b[i] = mstr_from_n(lb, 64);
+
+        memset(buf_1k_a, 'A' + (i & 7), sizeof buf_1k_a);
+        memcpy(buf_1k_b, buf_1k_a, sizeof buf_1k_b);
+        buf_1k_b[1000 + (i & 7)] ^= 1;
+        g_w16_1k_a[i] = mstr_from_n(buf_1k_a, sizeof buf_1k_a);
+        g_w16_1k_b[i] = mstr_from_n(buf_1k_b, sizeof buf_1k_b);
+
+        memset(buf_ua_a, 'M' + (i & 7), sizeof buf_ua_a);
+        memcpy(buf_ua_b, buf_ua_a, sizeof buf_ua_b);
+        buf_ua_b[250 + (i & 7)] ^= 1;
+        g_w16_unaligned_a[i] = mstr_slice(mstr_from_n(buf_ua_a, sizeof buf_ua_a), 3, 259);
+        g_w16_unaligned_b[i] = mstr_slice(mstr_from_n(buf_ua_b, sizeof buf_ua_b), 3, 259);
+    }
+}
+
+static size_t w16_sso_scalar(long iters)
+{
+    size_t acc = 0; long i;
+    for (i = 0; i < iters; i++) acc += w16_lcp_scalar_ref(&g_w16_sso_a[i & (W3_N - 1)], &g_w16_sso_b[i & (W3_N - 1)]);
+    return acc;
+}
+static size_t w16_sso_swar(long iters)
+{
+    size_t acc = 0; long i;
+    for (i = 0; i < iters; i++) acc += mstr_lcp_p(&g_w16_sso_a[i & (W3_N - 1)], &g_w16_sso_b[i & (W3_N - 1)]);
+    return acc;
+}
+static size_t w16_64_scalar(long iters)
+{
+    size_t acc = 0; long i;
+    for (i = 0; i < iters; i++) acc += w16_lcp_scalar_ref(&g_w16_64_a[i & (W3_N - 1)], &g_w16_64_b[i & (W3_N - 1)]);
+    return acc;
+}
+static size_t w16_64_swar(long iters)
+{
+    size_t acc = 0; long i;
+    for (i = 0; i < iters; i++) acc += mstr_lcp_p(&g_w16_64_a[i & (W3_N - 1)], &g_w16_64_b[i & (W3_N - 1)]);
+    return acc;
+}
+static size_t w16_1k_scalar(long iters)
+{
+    size_t acc = 0; long i;
+    for (i = 0; i < iters; i++) acc += w16_lcp_scalar_ref(&g_w16_1k_a[i & (W3_N - 1)], &g_w16_1k_b[i & (W3_N - 1)]);
+    return acc;
+}
+static size_t w16_1k_swar(long iters)
+{
+    size_t acc = 0; long i;
+    for (i = 0; i < iters; i++) acc += mstr_lcp_p(&g_w16_1k_a[i & (W3_N - 1)], &g_w16_1k_b[i & (W3_N - 1)]);
+    return acc;
+}
+static size_t w16_unaligned_scalar(long iters)
+{
+    size_t acc = 0; long i;
+    for (i = 0; i < iters; i++) acc += w16_lcp_scalar_ref(&g_w16_unaligned_a[i & (W3_N - 1)], &g_w16_unaligned_b[i & (W3_N - 1)]);
+    return acc;
+}
+static size_t w16_unaligned_swar(long iters)
+{
+    size_t acc = 0; long i;
+    for (i = 0; i < iters; i++) acc += mstr_lcp_p(&g_w16_unaligned_a[i & (W3_N - 1)], &g_w16_unaligned_b[i & (W3_N - 1)]);
+    return acc;
+}
+
 static row run_w14(const char *name, w14_fn f, long iters)
 {
     row r;
@@ -1765,6 +1863,24 @@ static void print_w13(const w3_row *rows, int n, int md)
     }
 }
 
+static void print_w16(const w3_row *rows, int n, int md)
+{
+    int i;
+    if (md) {
+        printf("\n### W16: mstr_lcp (scalar vs 8-byte XOR SWAR)\n\n"
+               "| workload | scalar (ns/op) | swar (ns/op) | speedup |\n|---|---:|---:|---:|\n");
+        for (i = 0; i < n; i++)
+            printf("| %s | %.1f | %.1f | %.2fx |\n", rows[i].name, rows[i].val_ns, rows[i].ptr_ns,
+                   rows[i].val_ns / rows[i].ptr_ns);
+    } else {
+        printf("\nW16: mstr_lcp (scalar vs 8-byte XOR SWAR)\n%-26s %12s %12s %10s\n",
+               "workload", "scalar ns", "swar ns", "speedup");
+        for (i = 0; i < n; i++)
+            printf("%-26s %12.1f %12.1f %9.2fx\n", rows[i].name, rows[i].val_ns, rows[i].ptr_ns,
+                   rows[i].val_ns / rows[i].ptr_ns);
+    }
+}
+
 static void print_rows(const char *title, const row *rows, int n, int md, int with_retained)
 {
     int i;
@@ -1790,7 +1906,7 @@ int main(int argc, char **argv)
     char ref[512], got[512];
     size_t rn, gn, i;
     row r1[6], r2[6], r14[4], r15[6];
-    w3_row r3[6], r4[7], r5[6], r6[4], r7[4], r8[4], r9[4], r10[4], r11[4], r12[8], r13[9];
+    w3_row r3[6], r4[7], r5[6], r6[4], r7[4], r8[4], r9[4], r10[4], r11[4], r12[8], r13[9], r16[4];
     w1_fn f1[6] = {w1_malloc_steps, w1_malloc_fused, w1_sds, w1_mstr_nested, w1_mstr_pipe, w1_mstr_fused};
     w2_fn f2[6] = {w2_mstr_each, w2_mstr_each_prebuilt, w2_mstr_split, w2_sds, w2_malloc_dup, w2_malloc_scan};
 
@@ -1809,6 +1925,7 @@ int main(int argc, char **argv)
     build_w11();
     build_w12();
     build_w13();
+    build_w16();
 
     /* all implementations must agree before anything is timed */
     rn = w1_malloc_fused(W1_IN, ref, sizeof ref);
@@ -1926,6 +2043,11 @@ int main(int argc, char **argv)
     r15[4] = run_w14("nested: 4-op LUT (1KB)", w15_1k_nested, 50000);
     r15[5] = run_w14("MSTR_PIPE: 4-op LUT (1KB)", w15_1k_pipe, 50000);
     print_rows("W15: multi-op LUT fusion (upper->repl->repl->lower)", r15, 6, md, 0);
+    r16[0] = run_w4("lcp: SSO (20B)", w16_sso_scalar, w16_sso_swar);
+    r16[1] = run_w4("lcp: 64B REGION", w16_64_scalar, w16_64_swar);
+    r16[2] = run_w4_n("lcp: 1KB (mismatch @1003)", w16_1k_scalar, w16_1k_swar, 200000);
+    r16[3] = run_w4_n("lcp: 256B unaligned (+3)", w16_unaligned_scalar, w16_unaligned_swar, 500000);
+    print_w16(r16, 4, md);
     free(g_w12_ooc_buf);
     return g_sink == 0;
 }

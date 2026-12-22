@@ -88,6 +88,27 @@ static void test_queries(void)
     CHECK(mstr_cmp(S("a"), S("ab")) == -1 && mstr_cmp(S(""), S("")) == 0);
     CHECK(mstr_cmp(mstr_from_n("\xff", 1), S("a")) == 1); /* unsigned compare */
 
+    /* mstr_lcp: empty, identical, embedded NULs, unequal lengths, short & long */
+    CHECK(mstr_lcp(S(""), S("")) == 0);
+    CHECK(mstr_lcp(mstr_empty(), S("abc")) == 0 && mstr_lcp(S("abc"), S("")) == 0);
+    CHECK(mstr_lcp(S("abc"), S("abc")) == 3);
+    CHECK(mstr_lcp(S("abc"), S("abcdef")) == 3 && mstr_lcp(S("abcdef"), S("abc")) == 3);
+    CHECK(mstr_lcp(S("xyz"), S("abc")) == 0);
+    CHECK(mstr_lcp(S("0123456789012345678901"), S("0123456789012345678901")) == 22);
+    CHECK(mstr_lcp(S("0123456789012345678901"), S("0123456789012345678902")) == 21);
+    CHECK(mstr_lcp(S("01234567890123456789012345678901"), S("01234567890123456789012345678901")) == 32);
+    CHECK(mstr_lcp(S("01234567890123456789012345678901"), S("012345678901234567X9012345678901")) == 18);
+    {
+        mstr n1 = mstr_from_n("ab\0cd\0ef", 8);
+        mstr n2 = mstr_from_n("ab\0cd\0eg", 8);
+        mstr n3 = mstr_from_n("ab\0cd\0ef", 8);
+        mstr n4 = mstr_from_n("ab\0\0\0\0\0\0\0\0x", 11);
+        mstr n5 = mstr_from_n("ab\0\0\0\0\0\0\0\0y", 11);
+        CHECK(mstr_lcp(n1, n2) == 7 && mstr_lcp(n1, n3) == 8);
+        CHECK(mstr_lcp(n4, n5) == 10);
+        CHECK(mstr_lcp_p(&n1, &n2) == 7 && mstr_lcp_p(&n1, &n1) == 8);
+    }
+
     CHECK(mstr_find(h, S("the")) == 0);
     CHECK(mstr_rfind(h, S("the")) == 31);
     CHECK(mstr_find(h, S("dog")) == 40 && mstr_rfind(h, S("dog")) == 40);

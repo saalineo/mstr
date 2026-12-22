@@ -63,6 +63,7 @@ extern uint64_t mstr_test_odd_backslash64_(uint64_t bs, uint64_t *prev_escaped);
 extern uint64_t mstr_test_prefix_xor64_swar_(uint64_t x);
 extern uint64_t mstr_test_prefix_xor64_(uint64_t x);
 extern mstr_delim_index mstr_test_delim_index_build_limit_(mstr s, mstr delim, size_t u32_limit);
+extern size_t mstr_test_lcp_scalar_(mstr a, mstr b);
 
 static int g_run, g_fail;
 
@@ -2075,6 +2076,46 @@ static void test_utf16_interop(void)
     }
 }
 
+static void test_lcp_differential(void)
+{
+    char bufa[128], bufb[128];
+    size_t off_a, off_b, len_a, len_b, mm;
+
+    for (size_t i = 0; i < sizeof bufa; i++) {
+        bufa[i] = (char)((i % 29u) + 'A');
+        if (i % 11u == 5u) bufa[i] = '\0';
+        bufb[i] = bufa[i];
+    }
+
+    /* Sweep unaligned offsets (0..7) and lengths (0..40) with mismatches at various positions */
+    for (off_a = 0; off_a < 8u; off_a++) {
+        for (off_b = 0; off_b < 8u; off_b++) {
+            for (len_a = 0; len_a <= 36u; len_a += 3u) {
+                for (len_b = 0; len_b <= 36u; len_b += 5u) {
+                    mstr a = mstr_from_n(bufa + off_a, len_a);
+                    mstr b = mstr_from_n(bufb + off_b, len_b);
+                    /* Note: bufa + off_a and bufb + off_b may differ when off_a != off_b */
+                    CHECK(mstr_lcp(a, b) == mstr_test_lcp_scalar_(a, b));
+                    CHECK(mstr_lcp_p(&a, &b) == mstr_test_lcp_scalar_(a, b));
+                }
+            }
+        }
+    }
+
+    /* Identical buffers with single-byte mismatch at every position 0..72 */
+    for (mm = 0; mm <= 72u; mm++) {
+        memcpy(bufb, bufa, 80u);
+        if (mm < 72u) bufb[mm] ^= 0x01;
+        for (off_a = 0; off_a < 8u; off_a++) {
+            mstr a = mstr_from_n(bufa + off_a, 72u - off_a);
+            mstr b = mstr_from_n(bufb + off_a, 72u - off_a);
+            size_t got = mstr_lcp(a, b);
+            size_t exp = mstr_test_lcp_scalar_(a, b);
+            CHECK(got == exp);
+        }
+    }
+}
+
 int main(void)
 {
     test_bit_helpers();
@@ -2100,6 +2141,7 @@ int main(void)
     test_delim_index();
     test_u8_sanitize();
     test_utf16_interop();
+    test_lcp_differential();
     printf("simd_enabled=%d little_endian=%d: %d checks, %d failed\n",
            mstr_test_simd_enabled_(), mstr_test_little_endian_(), g_run, g_fail);
     return g_fail != 0;
