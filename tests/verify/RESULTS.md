@@ -1,6 +1,6 @@
 # Bounded Verification & Equivalence Checking Results
 
-- **Generated (UTC):** 2026-12-19 09:19:15Z
+- **Generated (UTC):** 2026-12-22 16:03:36Z
 - **Repository:** `/home/oxide/Desktop/mstr`
 
 ## 1. Tool Evaluation & Availability
@@ -30,9 +30,9 @@
 ```text
 Test project /home/oxide/Desktop/mstr/build
     Start 17: simd
-1/4 Test #17: simd .............................   Passed    0.16 sec
+1/4 Test #17: simd .............................   Passed    0.22 sec
     Start 18: simd_scalar
-2/4 Test #18: simd_scalar ......................   Passed    0.17 sec
+2/4 Test #18: simd_scalar ......................   Passed    0.26 sec
     Start 19: verify
 3/4 Test #19: verify ...........................   Passed    0.03 sec
     Start 20: verify_scalar
@@ -40,21 +40,21 @@ Test project /home/oxide/Desktop/mstr/build
 
 100% tests passed out of 4
 
-Total Test time (real) =   0.39 sec
+Total Test time (real) =   0.54 sec
 ```
 
 ### Direct run `./build/test_verify` (SIMD enabled)
 - **Command:** `./build/test_verify`
 - **Exit code:** `0`
 ```text
-verify simd_enabled=1: 851052 checks, 0 failed
+verify simd_enabled=1: 851080 checks, 0 failed
 ```
 
 ### Direct run `./build/test_verify_scalar` (portable SWAR/scalar)
 - **Command:** `./build/test_verify_scalar`
 - **Exit code:** `0`
 ```text
-verify simd_enabled=0: 851052 checks, 0 failed
+verify simd_enabled=0: 851080 checks, 0 failed
 ```
 
 ### ASan+UBSan verification (`build-asan`)
@@ -63,17 +63,17 @@ verify simd_enabled=0: 851052 checks, 0 failed
 ```text
 Test project /home/oxide/Desktop/mstr/build-asan
     Start 17: simd
-1/4 Test #17: simd .............................   Passed    0.52 sec
+1/4 Test #17: simd .............................   Passed    0.78 sec
     Start 18: simd_scalar
-2/4 Test #18: simd_scalar ......................   Passed    0.57 sec
+2/4 Test #18: simd_scalar ......................   Passed    0.96 sec
     Start 19: verify
-3/4 Test #19: verify ...........................   Passed    0.10 sec
+3/4 Test #19: verify ...........................   Passed    0.12 sec
     Start 20: verify_scalar
-4/4 Test #20: verify_scalar ....................   Passed    0.10 sec
+4/4 Test #20: verify_scalar ....................   Passed    0.13 sec
 
 100% tests passed out of 4
 
-Total Test time (real) =   1.30 sec
+Total Test time (real) =   1.99 sec
 ```
 
 ### CBMC harness concrete self-test (`cbmc_harness.c`)
