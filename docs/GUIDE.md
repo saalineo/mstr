@@ -153,6 +153,7 @@ size_t mstr_len(mstr s);
 int    mstr_is_empty(mstr s);
 int    mstr_eq(mstr a, mstr b);               // 1 if equal
 int    mstr_cmp(mstr a, mstr b);              // -1, 0, 1 (bytewise, then length)
+size_t mstr_lcp(mstr a, mstr b);              // longest common prefix length in bytes
 size_t mstr_find(mstr hay, mstr needle);      // index, or MSTR_NPOS
 size_t mstr_rfind(mstr hay, mstr needle);     // last index, or MSTR_NPOS
 int    mstr_contains(mstr hay, mstr needle);
@@ -162,6 +163,7 @@ char   mstr_at(mstr s, size_t i);             // bounds-checked: aborts if i >= 
 ```
 
 Search results are plain byte indexes. An empty needle matches at index 0 (`rfind`: at the end).
+`mstr_lcp` is binary-safe (embedded `\0` bytes compare normally) and compares 8 bytes at a time via XOR; pointer-based variants (`mstr_eq_p`, `mstr_cmp_p`, `mstr_lcp_p`, `mstr_find_p`) avoid 24-byte by-value copies in tight loops.
 
 ```c
 #include <stdio.h>
@@ -725,7 +727,38 @@ int main()
 * Why `mstr::Scope` and not a namespace: a namespace cannot share its name with the type `mstr`, so `Scope` and
   `Box` are classes nested inside it.
 
-## 17. Mistakes to avoid
+## 17. Small string sets (`mstr_set16`)
+
+When you need fast membership lookup over a small fixed set of up to 16 strings (for example HTTP headers, CLI flags, or keywords), `mstr_set16` avoids scanning and dereferencing every string on a miss:
+
+```c
+mstr_set16 mstr_set16_build(const mstr *items, size_t n);
+size_t     mstr_set16_count(const mstr_set16 *set);
+size_t     mstr_lookup(const mstr_set16 *set, mstr key); // index in [0, count) or MSTR_NPOS
+```
+
+* `mstr_set16_build` deduplicates `items`, aborts if there are more than 16 distinct strings, and allocates **exact-sized** storage in the current scope (or nothing at all for an empty set).
+* `mstr_lookup` computes a 16-bit hash of `key`, compares it in parallel against all stored hashes, and only dereferences string bytes for exact comparison when a hash matches (continuing past any hash collision).
+
+```c
+#include <stdio.h>
+#include "mstr.h"
+
+int main(void)
+{
+    mstr_scope {
+        mstr keys[] = { S("GET"), S("POST"), S("PUT"), S("GET") };
+        mstr_set16 methods = mstr_set16_build(keys, 4);
+
+        size_t idx = mstr_lookup(&methods, S("POST"));
+        size_t miss = mstr_lookup(&methods, S("DELETE"));
+        printf("count=%zu post=%zu miss=%d\n",
+               mstr_set16_count(&methods), idx, miss == MSTR_NPOS);
+    }
+}
+```
+
+## 18. Mistakes to avoid
 
 | don't | do instead |
 |---|---|
@@ -740,12 +773,13 @@ int main()
 | read the bytes of a VIEW assuming a trailing NUL | use `MSTR_CSTR` |
 | do work in the implicit root scope | open a scope (checked mode warns you) |
 
-## 18. Cheat sheet
+## 19. Cheat sheet
 
 ```c
 // make                 S("lit")  mstr_from(c)  mstr_from_n(p,n)  mstr_fmt(f,...)  mstr_empty()
-// ask                  mstr_len  mstr_is_empty  mstr_eq  mstr_cmp  mstr_find  mstr_rfind  mstr_contains
+// ask                  mstr_len  mstr_is_empty  mstr_eq  mstr_cmp  mstr_lcp  mstr_find  mstr_rfind  mstr_contains
 //                      mstr_starts_with  mstr_ends_with  mstr_at
+// small set            mstr_set16_build  mstr_set16_count  mstr_lookup
 // transform            mstr_slice(s,b,e)  mstr_trim/ltrim/rtrim  mstr_cat  mstr_replace(_all)
 //                      mstr_upper/lower  mstr_repeat  mstr_join
 // loop                 mstr_each(tok,s,delim) { }   mstr_lines(line,s) { }   mstr_split(s,delim,&n)
