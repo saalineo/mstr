@@ -285,6 +285,9 @@ if(NOT MSVC)
     add_test(NAME nodiscard_warnings
              COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/check_nodiscard.py
                      ${CMAKE_C_COMPILER} ${CMAKE_CXX_COMPILER} ${CMAKE_SOURCE_DIR})
+    add_test(NAME cpp_lifetime
+             COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/check_cpp_lifetime.py
+                     ${CMAKE_CXX_COMPILER} ${CMAKE_SOURCE_DIR})
   endif()
 endif()
 

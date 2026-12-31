@@ -54,6 +54,15 @@ extern "C" {
 #define MSTR_NODISCARD
 #endif
 
+#if defined(__cplusplus) && defined(__has_cpp_attribute)
+#if __has_cpp_attribute(clang::lifetimebound)
+#define MSTR_LIFETIMEBOUND [[clang::lifetimebound]]
+#endif
+#endif
+#ifndef MSTR_LIFETIMEBOUND
+#define MSTR_LIFETIMEBOUND
+#endif
+
 /* 24 bytes, alignment 8 (the uint64_t member only provides alignment;
  * fields are accessed with memcpy / byte indices, never typed pointers). */
 typedef union mstr {
@@ -66,12 +75,12 @@ typedef union mstr {
     class Scope;
     class Box;
     size_t size() const;
-    const char *data() const; /* SSO: points INTO this object */
+    const char *data() const MSTR_LIFETIMEBOUND; /* SSO: points INTO this object */
     char operator[](size_t i) const; /* bounds-checked, aborts */
     bool operator==(const union mstr &o) const;
     bool operator!=(const union mstr &o) const;
 #ifdef MSTR_CXX17_
-    operator std::string_view() const;          /* implicit; SSO views point into *this */
+    operator std::string_view() const MSTR_LIFETIMEBOUND; /* implicit; SSO views point into *this */
     explicit operator std::string() const;
     bool operator==(std::string_view o) const;
     static union mstr from(std::string_view v); /* copies: SSO, else REGION in the current scope */
