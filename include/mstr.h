@@ -42,6 +42,18 @@ extern "C" {
 #define MSTR_NORETURN
 #endif
 
+#if defined(MSTR_CXX17_)
+#define MSTR_NODISCARD [[nodiscard]]
+#elif defined(MSTR_GNU_)
+#define MSTR_NODISCARD __attribute__((warn_unused_result))
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L
+#define MSTR_NODISCARD [[nodiscard]]
+#elif defined(_MSC_VER)
+#define MSTR_NODISCARD _Check_return_
+#else
+#define MSTR_NODISCARD
+#endif
+
 /* 24 bytes, alignment 8 (the uint64_t member only provides alignment;
  * fields are accessed with memcpy / byte indices, never typed pointers). */
 typedef union mstr {
@@ -360,7 +372,7 @@ size_t mstr_scope_remaining(void);
  * already lives in an older scope are returned unchanged; otherwise the bytes
  * are memmove'd down to the child's bookmark. After this the scope is closed
  * (a later leave is a no-op) and every other value created inside is dead. */
-mstr mstr_promote_(mstr_scope_t *s, mstr v, const char *file, int line);
+MSTR_NODISCARD mstr mstr_promote_(mstr_scope_t *s, mstr v, const char *file, int line);
 #define mstr_promote(s, v) mstr_promote_((s), (v), MSTR_LOC_)
 #define mstr_scope_return(s, v) mstr_promote((s), (v))
 
@@ -538,7 +550,7 @@ typedef struct mstr_box {
     unsigned kind; /* 0 empty, 1 small, 2 heap, 3 freed */
 } mstr_box;
 
-mstr_box mstr_own(mstr s);             /* copies; does not consume s */
+MSTR_NODISCARD mstr_box mstr_own(mstr s);             /* copies; does not consume s */
 mstr mstr_unbox(const mstr_box *b);    /* SSO copy, or a VIEW into the box buffer */
 int mstr_box_contains(const mstr_box *b, mstr needle);
 void mstr_box_free(mstr_box *b);       /* idempotent */
@@ -555,8 +567,8 @@ void mstr_box_free(mstr_box *b);       /* idempotent */
  * valid on any thread, but only while that thread holds a reference. Plain
  * REGION/VIEW values tied to a scope must never cross threads. */
 typedef struct mstr_shared mstr_shared;
-mstr_shared *mstr_share(mstr s);
-mstr_shared *mstr_share_retain(mstr_shared *sh); /* returns sh */
+MSTR_NODISCARD mstr_shared *mstr_share(mstr s);
+MSTR_NODISCARD mstr_shared *mstr_share_retain(mstr_shared *sh); /* returns sh */
 void mstr_share_release(mstr_shared *sh);
 mstr mstr_share_get(const mstr_shared *sh);      /* SSO copy or VIEW */
 int mstr_shared_contains(const mstr_shared *sh, mstr needle);
