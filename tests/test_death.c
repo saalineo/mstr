@@ -256,7 +256,8 @@ static void d_promote_with_open_inner(void)
     mstr_scope_t outer = mstr_scope_enter();
     mstr_scope_t inner = mstr_scope_enter();
     (void)inner;
-    (void)mstr_promote(&outer, S("x"));
+    mstr r = mstr_promote(&outer, S("x"));
+    (void)r;
 }
 
 /* ---- pipeline scope ownership & cross-scope misuse ---- */
@@ -383,7 +384,8 @@ static void d_budget_after_promote_exceeded(void)
     (void)big(30, 'p'); /* 32 used, 64 remaining */
     {
         mstr_scope_t child = mstr_scope_enter();
-        (void)mstr_promote(&child, big(40, 'r')); /* 48 used in parent -> 80 total, 16 remaining */
+        mstr r = mstr_promote(&child, big(40, 'r')); /* 48 used in parent -> 80 total, 16 remaining */
+        (void)r;
     }
     (void)big(23, 'x'); /* 24 > 16 remaining */
     mstr_scope_leave(&parent);
@@ -428,7 +430,7 @@ static void d_noalloc_promote(void)
 {
     mstr_scope_t s = mstr_scope_enter();
     mstr v = big(30, 'p');
-    mstr_noalloc { (void)mstr_promote(&s, v); }
+    mstr_noalloc { mstr r = mstr_promote(&s, v); (void)r; }
 }
 static void d_pipe_too_many_descriptors(void)
 {

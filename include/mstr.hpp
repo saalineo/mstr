@@ -37,7 +37,7 @@ public:
     Scope &operator=(const Scope &) = delete;
 
     // Ends this scope now and returns `v` valid in the parent scope.
-    mstr promote(mstr v) { return mstr_promote_(&s_, v, nullptr, 0); }
+    MSTR_NODISCARD mstr promote(mstr v) { return mstr_promote_(&s_, v, nullptr, 0); }
 
 private:
     mstr_scope_t s_;

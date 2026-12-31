@@ -256,6 +256,9 @@ if(NOT MSVC)
     add_test(NAME docs_programs_build_and_run
              COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/check_guide.py
                      ${CMAKE_C_COMPILER} ${CMAKE_CXX_COMPILER} ${CMAKE_SOURCE_DIR})
+    add_test(NAME nodiscard_warnings
+             COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/check_nodiscard.py
+                     ${CMAKE_C_COMPILER} ${CMAKE_CXX_COMPILER} ${CMAKE_SOURCE_DIR})
   endif()
 endif()
 
