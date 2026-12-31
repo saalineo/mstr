@@ -10,6 +10,23 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#if defined(__SANITIZE_ADDRESS__)
+#define MSTR_ASAN_ENABLED_ 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define MSTR_ASAN_ENABLED_ 1
+#endif
+#endif
+
+#ifdef MSTR_ASAN_ENABLED_
+#include <sanitizer/asan_interface.h>
+#define MSTR_ASAN_POISON_(addr, size)   ASAN_POISON_MEMORY_REGION((addr), (size))
+#define MSTR_ASAN_UNPOISON_(addr, size) ASAN_UNPOISON_MEMORY_REGION((addr), (size))
+#else
+#define MSTR_ASAN_POISON_(addr, size)   ((void)0)
+#define MSTR_ASAN_UNPOISON_(addr, size) ((void)0)
+#endif
+
 /* Architecture-specific SIMD feature detection.
  * SIMD is strictly optional: defining MSTR_NO_SIMD forces portable SWAR/scalar paths. */
 #if (defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__) || \
@@ -267,8 +284,8 @@ static uint32_t next_box_key(tstate *t)
 static void ts_free(tstate *t)
 {
     chunk *c;
-    while (t->cur) { c = t->cur; t->cur = c->prev; mm_free(c); }
-    while (t->freelist) { c = t->freelist; t->freelist = c->prev; mm_free(c); }
+    while (t->cur) { c = t->cur; t->cur = c->prev; MSTR_ASAN_UNPOISON_(cdata(c), c->cap); mm_free(c); }
+    while (t->freelist) { c = t->freelist; t->freelist = c->prev; MSTR_ASAN_UNPOISON_(cdata(c), c->cap); mm_free(c); }
     mm_free(t->frames);
 #ifdef MSTR_CHECKED
     { unsigned i; for (i = 0; i < QUAR_SIZE; i++) if (t->quar[i]) mm_free(t->quar[i]); }
@@ -316,10 +333,12 @@ static void release_list(tstate *t, chunk *list)
         chunk *c = list;
         list = c->prev;
         if (c->cap <= CHUNK_MAX && t->nfree < FREELIST_MAX) {
+            MSTR_ASAN_POISON_(cdata(c), c->cap);
             c->prev = t->freelist;
             t->freelist = c;
             t->nfree++;
         } else {
+            MSTR_ASAN_UNPOISON_(cdata(c), c->cap);
             mm_free(c);
         }
     }
@@ -339,6 +358,7 @@ static chunk *chunk_take(tstate *t, size_t need, chunk **pool)
         else if (cap < CHUNK_MAX) t->next_size = cap * 2;
         c = (chunk *)xmalloc(CHUNK_HDR + cap);
         c->cap = cap;
+        MSTR_ASAN_POISON_(cdata(c), c->cap);
     }
 found:
     c->prev = 0;
@@ -448,6 +468,7 @@ static void *arena_alloc(tstate *t, size_t n)
     p = cdata(c) + c->used;
     c->used += sz;
     t->live_bytes += sz;
+    MSTR_ASAN_UNPOISON_(p, n);
     return p;
 }
 
@@ -455,7 +476,7 @@ void *mstr_scope_alloc(size_t n) { return arena_alloc(ts_get(), n); }
 
 /* Rewind to a bookmark; returns the detached chunks (still intact) so that
  * promote can read from them before they are recycled. */
-static chunk *rewind_detach(tstate *t, chunk *b, size_t off)
+static chunk *rewind_detach(tstate *t, chunk *b, size_t off, size_t *old_used)
 {
     chunk *pool = 0;
     while (t->cur && t->cur != b) {
@@ -466,12 +487,35 @@ static chunk *rewind_detach(tstate *t, chunk *b, size_t off)
         pool = c;
     }
     if (t->cur != b) mstr_fail_(0, 0, "arena corrupted: scope bookmark not found");
+    if (old_used) *old_used = b ? b->used : 0;
     if (b) {
         assert(off <= b->used);
         t->live_bytes -= (b->used - off);
         b->used = off;
     }
     return pool;
+}
+
+/* Poison rewound space in the bookmark chunk and any unused tail of a fresh
+ * destination chunk after promote/pipe commit has finished reading sources. */
+static void asan_poison_rewound_(chunk *b, size_t boff, size_t old_used, chunk *dest_c, size_t sz)
+{
+#ifdef MSTR_ASAN_ENABLED_
+    if (dest_c == b) {
+        if (b && boff + sz < old_used) {
+            MSTR_ASAN_POISON_(cdata(b) + boff + sz, old_used - (boff + sz));
+        }
+    } else {
+        if (b && old_used > boff) {
+            MSTR_ASAN_POISON_(cdata(b) + boff, old_used - boff);
+        }
+        if (dest_c && sz < dest_c->cap) {
+            MSTR_ASAN_POISON_(cdata(dest_c) + sz, dest_c->cap - sz);
+        }
+    }
+#else
+    (void)b; (void)boff; (void)old_used; (void)dest_c; (void)sz;
+#endif
 }
 
 size_t mstr_debug_arena_used_(void)
@@ -749,7 +793,13 @@ void mstr_scope_leave(mstr_scope_t *s)
         }
     }
     s->active = 0;
-    release_list(t, rewind_detach(t, (chunk *)s->chunk, s->off));
+    {
+        chunk *b = (chunk *)s->chunk;
+        size_t old_used = 0;
+        chunk *pool = rewind_detach(t, b, s->off, &old_used);
+        asan_poison_rewound_(b, s->off, old_used, 0, 0);
+        release_list(t, pool);
+    }
     for (d = s->depth; d <= t->depth; d++) {
         t->frames[d].serial = 0;
         t->frames[d].strict = 0;
@@ -814,6 +864,8 @@ mstr mstr_promote_(mstr_scope_t *s, mstr v, const char *file, int line)
     unsigned st = mstr_state(&v);
     size_t n, sz;
     const char *p;
+    chunk *b = (chunk *)s->chunk;
+    size_t boff = s->off, old_used = 0;
     chunk *pool, *c;
     char *dest;
     if (!scope_live(t, s)) mstr_fail_(file, line, "mstr_promote: scope is not the live scope of this thread");
@@ -829,7 +881,7 @@ mstr mstr_promote_(mstr_scope_t *s, mstr v, const char *file, int line)
     sz = round8(add_(n, 1u));
     enforce_noalloc_(t, "mstr_promote");
     enforce_budget_at_(t, s->depth - 1u, sz, t->frames[s->depth].base_used, file, line, "mstr_promote");
-    pool = rewind_detach(t, (chunk *)s->chunk, s->off); /* source bytes stay intact */
+    pool = rewind_detach(t, b, boff, &old_used); /* source bytes stay intact */
     s->active = 0;
     t->frames[s->depth].serial = 0;
     t->frames[s->depth].strict = 0;
@@ -844,10 +896,12 @@ mstr mstr_promote_(mstr_scope_t *s, mstr v, const char *file, int line)
         t->cur = c = nc;
     }
     dest = cdata(c) + c->used;
+    MSTR_ASAN_UNPOISON_(dest, add_(n, 1u));
     memmove(dest, p, n); /* may overlap the source (same chunk, shifting down) */
     dest[n] = '\0';
     c->used += sz;
     t->live_bytes += sz;
+    asan_poison_rewound_(b, boff, old_used, c, sz);
     release_list(t, pool);
     return mstr_make_long_(MSTR_REGION, dest, n, t->depth, t->frames[t->depth].serial);
 }
@@ -5513,17 +5567,18 @@ static mstr pipe_commit_at_(tstate *t, chunk **mark_chunk, size_t *mark_off, mst
 {
     chunk *b = *mark_chunk, *c, *pool;
     unsigned st = mstr_state(&r);
-    size_t n = 0, sz;
+    size_t n = 0, sz, boff = *mark_off, old_used = 0;
     const char *src = 0;
     char *dest;
     int copy = 0;
     if ((st == MSTR_REGION || st == MSTR_VIEW) && !mstr_is_box_view_(&r) && mstr_serial_(&r) != 0) {
         src = mstr_ptr(&r);
         n = mstr_len(r);
-        copy = above_mark(t, b, *mark_off, src);
+        copy = above_mark(t, b, boff, src);
     }
-    pool = rewind_detach(t, b, *mark_off); /* drops the dead input and all step temporaries */
+    pool = rewind_detach(t, b, boff, &old_used); /* drops the dead input and all step temporaries */
     if (!copy) { /* SSO, STATIC, or bytes that live below the mark: nothing to keep */
+        asan_poison_rewound_(b, boff, old_used, 0, 0);
         release_list(t, pool);
         return r;
     }
@@ -5539,10 +5594,12 @@ static mstr pipe_commit_at_(tstate *t, chunk **mark_chunk, size_t *mark_off, mst
         *mark_off = 0;
     }
     dest = cdata(c) + c->used;
+    MSTR_ASAN_UNPOISON_(dest, add_(n, 1u));
     if (dest != src) memmove(dest, src, n); /* overlap-safe; the source stays intact in `pool` until now */
     dest[n] = '\0';
     c->used += sz;
     t->live_bytes += sz;
+    asan_poison_rewound_(b, boff, old_used, c, sz);
     release_list(t, pool);
     return mstr_make_long_(MSTR_REGION, dest, n, t->depth, t->frames[t->depth].serial);
 }
@@ -6628,7 +6685,9 @@ static int pipe_is_repl_tail_(const mstr_xf_op *ops, unsigned idx, unsigned nops
 
 static void pipe_rewind_temp_(tstate *t, chunk *bm, size_t boff)
 {
-    chunk *pool = rewind_detach(t, bm, boff);
+    size_t old_used = 0;
+    chunk *pool = rewind_detach(t, bm, boff, &old_used);
+    asan_poison_rewound_(bm, boff, old_used, 0, 0);
     release_list(t, pool);
 }
 

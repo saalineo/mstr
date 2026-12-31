@@ -97,6 +97,12 @@ if(NOT MSVC)
   target_link_libraries(test_m2_checked mstr_checked)
   add_test(NAME m2_checked COMMAND test_m2_checked)
   set_tests_properties(m2_checked PROPERTIES ENVIRONMENT MSTR_NO_ROOT_WARNING=1)
+  if(MSTR_SANITIZE)
+    add_executable(test_asan_poison tests/test_asan_poison.c)
+    target_link_libraries(test_asan_poison mstr)
+    add_test(NAME asan_poison COMMAND test_asan_poison)
+    set_tests_properties(asan_poison PROPERTIES ENVIRONMENT MSTR_NO_ROOT_WARNING=1)
+  endif()
 
 endif()
 
