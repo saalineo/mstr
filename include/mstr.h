@@ -104,10 +104,20 @@ MSTR_NORETURN void mstr_fail_(const char *file, int line, const char *msg);
  * use-after-free. Always defined; only called automatically when MSTR_CHECKED
  * is set. */
 void mstr_check_(const mstr *s);
+void mstr_check_release_(const mstr *s);
 #ifdef MSTR_CHECKED
 #define MSTR_VALIDATE_(sp) mstr_check_(sp)
+#define MSTR_VALIDATE_BOUNDARY_(sp) mstr_check_(sp)
+#elif defined(MSTR_RELEASE_CHECKS)
+#define MSTR_VALIDATE_(sp) ((void)0)
+#define MSTR_VALIDATE_BOUNDARY_(sp)                                                    \
+    do {                                                                               \
+        unsigned mstr_st_ = mstr_state(sp);                                            \
+        if (mstr_st_ != MSTR_SSO && mstr_st_ != MSTR_STATIC) mstr_check_release_(sp);  \
+    } while (0)
 #else
 #define MSTR_VALIDATE_(sp) ((void)0)
+#define MSTR_VALIDATE_BOUNDARY_(sp) ((void)0)
 #endif
 
 static inline unsigned mstr_state(const mstr *s) { return (unsigned)(s->b[MSTR_TAG_] & 3u); }
@@ -134,6 +144,9 @@ static inline const char *mstr_ptr(const mstr *s)
     const char *p;
     MSTR_VALIDATE_(s);
     if (mstr_state(s) == MSTR_SSO) return (const char *)s->b;
+#if !defined(MSTR_CHECKED) && defined(MSTR_RELEASE_CHECKS)
+    if (mstr_state(s) != MSTR_STATIC) mstr_check_release_(s);
+#endif
     memcpy(&p, s->b, sizeof p);
     return p;
 }
