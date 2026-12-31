@@ -751,6 +751,22 @@ void mstr_check_(const mstr *s)
     abort();
 }
 
+void mstr_check_release_(const mstr *s)
+{
+    unsigned st, d;
+    uint64_t ser;
+    tstate *t;
+    if (!s) mstr_fail_(0, 0, "mstr_check_release_: null pointer");
+    st = mstr_state(s);
+    if (st == MSTR_SSO || st == MSTR_STATIC || mstr_is_box_view_(s)) return;
+    ser = mstr_serial_(s);
+    if (ser == 0) return; /* VIEW into STATIC / shared / >128MB box: immortal */
+    d = mstr_depth_(s);
+    t = ts_get();
+    if (d <= t->depth && t->frames[d].serial == ser) return;
+    mstr_fail_(0, 0, "mstr: dangling or cross-thread string used after its scope ended");
+}
+
 /* Is `s` still the scope it claims to be on this thread's stack? */
 static int scope_live(const tstate *t, const mstr_scope_t *s)
 {
@@ -771,7 +787,7 @@ void mstr_scope_leave(mstr_scope_t *s)
     tstate *t;
     unsigned d;
     if (!s) {
-#ifdef MSTR_CHECKED
+#if defined(MSTR_CHECKED) || defined(MSTR_RELEASE_CHECKS)
         mstr_fail_(0, 0, "mstr_scope_leave: null pointer");
 #endif
         return;
@@ -779,7 +795,7 @@ void mstr_scope_leave(mstr_scope_t *s)
     if (!s->active) return;
     t = ts_get();
     if (!scope_live(t, s)) { /* an enclosing scope already unwound us */
-#ifdef MSTR_CHECKED
+#if defined(MSTR_CHECKED) || defined(MSTR_RELEASE_CHECKS)
         mstr_fail_(s->file, s->line,
                    "mstr_scope_leave: scope is not live on this thread (left on another thread, or already unwound)");
 #endif
@@ -870,7 +886,7 @@ mstr mstr_promote_(mstr_scope_t *s, mstr v, const char *file, int line)
     char *dest;
     if (!scope_live(t, s)) mstr_fail_(file, line, "mstr_promote: scope is not the live scope of this thread");
     if (t->depth != s->depth) mstr_fail_(file, line, "mstr_promote: scope has unclosed inner scopes");
-    MSTR_VALIDATE_(&v);
+    MSTR_VALIDATE_BOUNDARY_(&v);
     /* Nothing to copy if the bytes do not live in this scope's arena range. */
     if (st == MSTR_SSO || st == MSTR_STATIC || mstr_is_box_view_(&v) || mstr_serial_(&v) == 0 || mstr_depth_(&v) < s->depth) {
         mstr_scope_leave(s);
@@ -954,7 +970,7 @@ void mstr_promote_n_(mstr_scope_t *s, mstr *vals, size_t count, const char *file
     if (t->depth != s->depth) mstr_fail_(file, line, "mstr_promote_n: scope has unclosed inner scopes");
     if (count > 0 && !vals) mstr_fail_(file, line, "mstr_promote_n: null values array");
     for (i = 0; i < count; i++) {
-        MSTR_VALIDATE_(&vals[i]);
+        MSTR_VALIDATE_BOUNDARY_(&vals[i]);
         if (needs_promote_(s, &vals[i])) n_prom++;
     }
     if (n_prom == 0) {
@@ -3942,7 +3958,7 @@ mstr_box mstr_own(mstr s)
 
 mstr mstr_unbox(const mstr_box *b)
 {
-#ifdef MSTR_CHECKED
+#if defined(MSTR_CHECKED) || defined(MSTR_RELEASE_CHECKS)
     if (!b) mstr_fail_(0, 0, "mstr_unbox: null pointer");
 #endif
     switch (b->kind) {
@@ -3975,12 +3991,12 @@ mstr mstr_unbox(const mstr_box *b)
         return mstr_make_box_view_(b->ptr, b->len, h.key, 0);
     }
     case BOX_FREED:
-#ifdef MSTR_CHECKED
+#if defined(MSTR_CHECKED) || defined(MSTR_RELEASE_CHECKS)
         mstr_fail_(0, 0, "mstr_unbox: the box was already freed");
 #endif
         return mstr_empty();
     default:
-#ifdef MSTR_CHECKED
+#if defined(MSTR_CHECKED) || defined(MSTR_RELEASE_CHECKS)
         mstr_fail_(0, 0, "mstr_unbox: invalid or uninitialized box");
 #endif
         return mstr_empty();
@@ -3989,9 +4005,11 @@ mstr mstr_unbox(const mstr_box *b)
 
 void mstr_box_free(mstr_box *b)
 {
-#ifdef MSTR_CHECKED
+#if defined(MSTR_CHECKED) || defined(MSTR_RELEASE_CHECKS)
     if (!b) mstr_fail_(0, 0, "mstr_box_free: null pointer");
     if (b->kind > BOX_FREED) mstr_fail_(0, 0, "mstr_box_free: invalid or uninitialized box");
+#endif
+#ifdef MSTR_CHECKED
     if (b->kind == BOX_HEAP && (!b->ptr || b->len <= MSTR_SSO_MAX))
         mstr_fail_(0, 0, "mstr_box_free: corrupted heap box metadata");
 #endif
@@ -4071,10 +4089,10 @@ mstr mstr_share_get(const mstr_shared *sh)
 int mstr_box_contains(const mstr_box *b, mstr needle)
 {
     size_t nl;
-#ifdef MSTR_CHECKED
+#if defined(MSTR_CHECKED) || defined(MSTR_RELEASE_CHECKS)
     if (!b) mstr_fail_(0, 0, "mstr_box_contains: null pointer");
 #endif
-    MSTR_VALIDATE_(&needle);
+    MSTR_VALIDATE_BOUNDARY_(&needle);
     nl = mstr_len(needle);
     switch (b->kind) {
     case BOX_EMPTY:
@@ -4115,12 +4133,12 @@ int mstr_box_contains(const mstr_box *b, mstr needle)
         return raw_find(b->ptr, b->len, mstr_ptr(&needle), nl) != MSTR_NPOS;
     }
     case BOX_FREED:
-#ifdef MSTR_CHECKED
+#if defined(MSTR_CHECKED) || defined(MSTR_RELEASE_CHECKS)
         mstr_fail_(0, 0, "mstr_box_contains: the box was already freed");
 #endif
         return 0;
     default:
-#ifdef MSTR_CHECKED
+#if defined(MSTR_CHECKED) || defined(MSTR_RELEASE_CHECKS)
         mstr_fail_(0, 0, "mstr_box_contains: invalid or uninitialized box");
 #endif
         return 0;
@@ -7104,7 +7122,7 @@ const char *mstr_cstr_p(const mstr *s)
     const char *p;
     mstr r;
     char *d;
-    MSTR_VALIDATE_(s);
+    MSTR_VALIDATE_BOUNDARY_(s);
     st = mstr_state(s);
     if (st != MSTR_VIEW) return mstr_ptr(s); /* SSO, REGION, STATIC are NUL-terminated */
     n = mstr_len(*s);

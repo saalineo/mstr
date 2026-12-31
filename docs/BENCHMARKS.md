@@ -214,6 +214,23 @@ All CMake/CTest configurations built with `-Wall -Wextra -Wpedantic -Wconversion
 | W12: upper 64KB | 2589.0 | 2407.8 | 0.93x |
 | W13: u8_valid ASCII (16KB) | 180.5 | 190.5 | 1.06x |
 
+### `MSTR_RELEASE_CHECKS` (`exp/release-checks`, opt-in `-DMSTR_RELEASE_CHECKS=ON`)
+
+* **What is checked and where:** `mstr_check_release_` validates scope depth/serial for `MSTR_REGION` / `MSTR_VIEW` at `mstr_ptr` and ownership/escape boundaries (`mstr_cstr_p`, `mstr_own`, `mstr_share`, `mstr_promote`, `mstr_promote_n`, `mstr_box_contains`); `mstr_unbox`, `mstr_box_contains`, `mstr_box_free`, and `mstr_scope_leave` validate null/freed-box/cross-thread state.
+* **What is missed:** `mstr_len`, `mstr_eq_sso_`, `MSTR_SSO` / `MSTR_STATIC` internal integrity checks, and dangling `MSTR_VIEW_BOX_` dereferences after `mstr_box_free` (since release builds free box buffers without quarantine).
+
+| workload | unchecked (ns/op) | `MSTR_RELEASE_CHECKS` (ns/op) | ratio |
+|---|---:|---:|---:|
+| W1: mstr, nested calls (110B) | 93 | 105 | 1.13x |
+| W1: mstr, MSTR_PIPE (110B) | 372 | 372 | 1.00x |
+| W1: mstr, fused transform (110B) | 62 | 67 | 1.08x |
+| W2: mstr_split (20-field CSV) | 395 | 397 | 1.01x |
+| W3: eq (20B SSO) | 1.81 | 1.81 | 1.00x |
+| W3: eq ptr (20B SSO) | 1.40 | 1.40 | 1.00x |
+| W3: eq ptr (64B REGION) | 4.16 | 10.49 | 2.52x |
+| W16: lcp (20B SSO) | 4.4 | 4.6 | 1.05x |
+| W16: lcp (64B REGION) | 4.2 | 13.5 | 3.21x |
+
 ## What the numbers say
 
 * **Allocation counts:** mstr makes **zero** `malloc`/`free` calls per op on both W1 and W2. Hand-written
