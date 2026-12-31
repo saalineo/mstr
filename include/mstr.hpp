@@ -62,7 +62,7 @@ public:
     ~Box() { mstr_box_free(&b_); }
 
     // Borrowed view: valid until this Box is freed, moved from, or destroyed.
-    mstr view() const { return mstr_unbox(&b_); }
+    mstr view() const MSTR_LIFETIMEBOUND { return mstr_unbox(&b_); }
     // Frees the buffer and leaves a valid, empty Box (not the C "freed" state, which
     // checked builds treat as use-after-free).
     void reset() noexcept
