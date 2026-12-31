@@ -376,6 +376,13 @@ MSTR_NODISCARD mstr mstr_promote_(mstr_scope_t *s, mstr v, const char *file, int
 #define mstr_promote(s, v) mstr_promote_((s), (v), MSTR_LOC_)
 #define mstr_scope_return(s, v) mstr_promote((s), (v))
 
+/* Ends the scope AND promotes vals[0..count-1] into the parent scope in place.
+ * SSO/STATIC/box-view/parent-scope entries are left unchanged; arena entries in
+ * this scope are merged (overlapping/adjacent/duplicate views share storage),
+ * moved in arena order, and rebased. After this the scope is closed. */
+void mstr_promote_n_(mstr_scope_t *s, mstr *vals, size_t count, const char *file, int line);
+#define mstr_promote_n(s, vals, count) mstr_promote_n_((s), (vals), (count), MSTR_LOC_)
+
 /* Raw 8-byte-aligned bytes in the current scope (uninitialised). */
 void *mstr_scope_alloc(size_t n);
 /* Frees this thread's arena. Run automatically at thread exit on POSIX. */
