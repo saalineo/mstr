@@ -6755,20 +6755,40 @@ mstr mstr_pipe_flush_(mstr_pipe_t *p)
     return p->v;
 }
 
+static void pipe_guard_mark_(const tstate *t, const mstr_pipe_t *p, const char *fn)
+{
+    const chunk *bm = (const chunk *)p->chunk;
+    size_t boff = p->off;
+    size_t prev_end = boff;
+    size_t cur_used = t->cur ? t->cur->used : 0u;
+    if ((mstr_state(&p->v) == MSTR_REGION || mstr_state(&p->v) == MSTR_VIEW) &&
+        !mstr_is_box_view_(&p->v) && mstr_serial_(&p->v) != 0 &&
+        above_mark(t, bm, boff, mstr_ptr(&p->v))) {
+        prev_end = (size_t)(mstr_ptr(&p->v) - cdata((chunk *)bm)) + round8(add_(mstr_len(p->v), 1u));
+    }
+    if (t->cur != bm || cur_used != prev_end) {
+        char msg[192];
+        snprintf(msg, sizeof msg,
+                 "%s: arena allocation occurred inside active pipeline (would be silently invalidated)", fn);
+        mstr_fail_(0, 0, msg);
+    }
+}
+
 mstr mstr_pipe_hop_(mstr_pipe_t *p, mstr r)
 {
     tstate *t = ts_get();
     chunk *bm;
     size_t boff;
     pipe_validate_scope_(t, p, "mstr_pipe_hop_");
+    bm = (chunk *)p->chunk;
+    boff = p->off;
     if (p->queued) {
+        pipe_guard_mark_(t, p, "mstr_pipe_hop_");
         p->queued = 0;
         return p->v;
     }
     p->nops = 0;
     MSTR_VALIDATE_(&r);
-    bm = (chunk *)p->chunk;
-    boff = p->off;
     p->v = pipe_commit_at_(t, &bm, &boff, r, "mstr_pipe_hop_");
     p->chunk = bm;
     p->off = boff;
@@ -6778,9 +6798,11 @@ mstr mstr_pipe_hop_(mstr_pipe_t *p, mstr r)
 mstr mstr_pipe_end_(mstr_pipe_t *p)
 {
     tstate *t = ts_get();
+    mstr res;
     pipe_validate_scope_(t, p, "mstr_pipe_end_");
-    if (p->nops > 0u) return mstr_pipe_flush_(p);
-    return p->v;
+    res = (p->nops > 0u) ? mstr_pipe_flush_(p) : p->v;
+    p->serial = 0;
+    return res;
 }
 
 static void pipe_repl_init_stages_(pipe_repl_stage *stages, const mstr_xf_op *ops, unsigned count)
@@ -7090,6 +7112,7 @@ int mstr_pipe_eq(mstr_pipe_t *p, mstr target)
     eq = mstr_xf_eq(p->v, p->ops, p->nops, target);
     p->nops = 0u;
     p->queued = 0;
+    p->serial = 0;
     pipe_rewind_temp_(t, bm, boff);
     return eq;
 }
@@ -7106,6 +7129,7 @@ size_t mstr_pipe_find(mstr_pipe_t *p, mstr needle)
     pos = mstr_xf_find(p->v, p->ops, p->nops, needle);
     p->nops = 0u;
     p->queued = 0;
+    p->serial = 0;
     pipe_rewind_temp_(t, bm, boff);
     return pos;
 }
