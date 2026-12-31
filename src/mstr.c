@@ -906,6 +906,182 @@ mstr mstr_promote_(mstr_scope_t *s, mstr v, const char *file, int line)
     return mstr_make_long_(MSTR_REGION, dest, n, t->depth, t->frames[t->depth].serial);
 }
 
+typedef struct promote_item_ {
+    size_t orig_idx;
+    size_t chunk_idx;
+    size_t off;
+    size_t len;
+    size_t range_idx;
+} promote_item_;
+
+typedef struct promote_range_ {
+    size_t chunk_idx;
+    size_t start;
+    size_t end;
+    chunk *src_chunk;
+    char *dest;
+} promote_range_;
+
+static int needs_promote_(const mstr_scope_t *s, const mstr *v)
+{
+    unsigned st = mstr_state(v);
+    return st != MSTR_SSO && st != MSTR_STATIC && !mstr_is_box_view_(v) &&
+           mstr_serial_(v) != 0 && mstr_depth_(v) >= s->depth;
+}
+
+static int cmp_promote_item_(const void *a, const void *b)
+{
+    const promote_item_ *x = (const promote_item_ *)a;
+    const promote_item_ *y = (const promote_item_ *)b;
+    if (x->chunk_idx != y->chunk_idx) return (x->chunk_idx < y->chunk_idx) ? -1 : 1;
+    if (x->off != y->off) return (x->off < y->off) ? -1 : 1;
+    if (x->len != y->len) return (x->len < y->len) ? -1 : 1;
+    return (x->orig_idx < y->orig_idx) ? -1 : (x->orig_idx > y->orig_idx);
+}
+
+void mstr_promote_n_(mstr_scope_t *s, mstr *vals, size_t count, const char *file, int line)
+{
+    tstate *t = ts_get();
+    chunk *b = (chunk *)s->chunk;
+    size_t boff = s->off, old_used = 0;
+    size_t i, k, n_prom = 0, nchunks = 0, nr = 0, total_sz = 0;
+    promote_item_ stack_items[32], *items = stack_items;
+    promote_range_ stack_ranges[32], *ranges = stack_ranges;
+    chunk *stack_chunks[16], **chunks = stack_chunks;
+    chunk *c, *pool;
+
+    if (!scope_live(t, s)) mstr_fail_(file, line, "mstr_promote_n: scope is not the live scope of this thread");
+    if (t->depth != s->depth) mstr_fail_(file, line, "mstr_promote_n: scope has unclosed inner scopes");
+    if (count > 0 && !vals) mstr_fail_(file, line, "mstr_promote_n: null values array");
+    for (i = 0; i < count; i++) {
+        MSTR_VALIDATE_(&vals[i]);
+        if (needs_promote_(s, &vals[i])) n_prom++;
+    }
+    if (n_prom == 0) {
+        mstr_scope_leave(s);
+        return;
+    }
+
+    for (c = t->cur; c != b; c = c->prev) nchunks++;
+    nchunks++; /* include bookmark chunk b (or NULL if b == NULL, though n_prom > 0 implies t->cur != NULL) */
+    if (nchunks > 16) chunks = (chunk **)xmalloc(mul_(nchunks, sizeof(chunk *)));
+    {
+        size_t idx = nchunks - 1u;
+        for (c = t->cur; c != b; c = c->prev) chunks[idx--] = c;
+        chunks[0] = b;
+    }
+
+    if (n_prom > 32) {
+        items = (promote_item_ *)xmalloc(mul_(n_prom, sizeof(promote_item_)));
+        ranges = (promote_range_ *)xmalloc(mul_(n_prom, sizeof(promote_range_)));
+    }
+
+    k = 0;
+    for (i = 0; i < count; i++) {
+        const char *p;
+        size_t ci;
+        if (!needs_promote_(s, &vals[i])) continue;
+        p = mstr_ptr(&vals[i]);
+        for (ci = 0; ci < nchunks; ci++) {
+            chunk *ch = chunks[ci];
+            const char *lo, *hi;
+            if (!ch) continue;
+            lo = cdata(ch) + (ci == 0 ? boff : 0);
+            hi = cdata(ch) + ch->used;
+            if ((uintptr_t)p >= (uintptr_t)lo && (uintptr_t)p < (uintptr_t)hi) {
+                items[k].orig_idx = i;
+                items[k].chunk_idx = ci;
+                items[k].off = (size_t)(p - cdata(ch));
+                items[k].len = mstr_len(vals[i]);
+                items[k].range_idx = 0;
+                k++;
+                break;
+            }
+        }
+        if (ci == nchunks) mstr_fail_(file, line, "mstr_promote_n: value pointer outside scope arena");
+    }
+
+    qsort(items, n_prom, sizeof(promote_item_), cmp_promote_item_);
+
+    for (k = 0; k < n_prom; ) {
+        size_t ci = items[k].chunk_idx;
+        size_t r_start = items[k].off;
+        size_t r_end = items[k].off + items[k].len;
+        items[k].range_idx = nr;
+        k++;
+        while (k < n_prom && items[k].chunk_idx == ci && items[k].off <= r_end) {
+            size_t e = items[k].off + items[k].len;
+            if (e > r_end) r_end = e;
+            items[k].range_idx = nr;
+            k++;
+        }
+        ranges[nr].chunk_idx = ci;
+        ranges[nr].start = r_start;
+        ranges[nr].end = r_end;
+        ranges[nr].src_chunk = chunks[ci];
+        ranges[nr].dest = 0;
+        total_sz = add_(total_sz, round8(add_(r_end - r_start, 1u)));
+        nr++;
+    }
+
+    enforce_noalloc_(t, "mstr_promote_n");
+    enforce_budget_at_(t, s->depth - 1u, total_sz, t->frames[s->depth].base_used, file, line, "mstr_promote_n");
+
+    pool = rewind_detach(t, b, boff, &old_used);
+    s->active = 0;
+    t->frames[s->depth].serial = 0;
+    t->frames[s->depth].strict = 0;
+    t->frames[s->depth].base_used = 0;
+    t->frames[s->depth].budget = 0;
+    t->frames[s->depth].bounded = 0;
+    t->depth = s->depth - 1u;
+
+    for (i = 0; i < nr; i++) {
+        size_t r_len = ranges[i].end - ranges[i].start;
+        size_t sz = round8(add_(r_len, 1u));
+        const char *src = cdata(ranges[i].src_chunk) + ranges[i].start;
+        char *dest;
+        int need_new;
+        c = t->cur;
+        need_new = (!c || c->cap - c->used < sz);
+        if (!need_new && c == b && i + 1u < nr && ranges[i + 1u].chunk_idx == 0 &&
+            b->used + sz > ranges[i + 1u].start) {
+            need_new = 1;
+        }
+        if (need_new) {
+            chunk *nc = chunk_take(t, sz, 0);
+            nc->prev = c;
+            t->cur = c = nc;
+        }
+        dest = cdata(c) + c->used;
+        MSTR_ASAN_UNPOISON_(dest, add_(r_len, 1u));
+        memmove(dest, src, r_len);
+        dest[r_len] = '\0';
+        c->used += sz;
+        t->live_bytes += sz;
+        ranges[i].dest = dest;
+    }
+
+    for (k = 0; k < n_prom; k++) {
+        promote_item_ *it = &items[k];
+        promote_range_ *rg = &ranges[it->range_idx];
+        char *new_p = rg->dest + (it->off - rg->start);
+        unsigned st = (it->off + it->len == rg->end) ? MSTR_REGION : MSTR_VIEW;
+        vals[it->orig_idx] = mstr_make_long_(st, new_p, it->len, t->depth, t->frames[t->depth].serial);
+    }
+
+    if (b && b->used < old_used) {
+        MSTR_ASAN_POISON_(cdata(b) + b->used, old_used - b->used);
+    }
+    release_list(t, pool);
+
+    if (chunks != stack_chunks) mm_free(chunks);
+    if (items != stack_items) {
+        mm_free(items);
+        mm_free(ranges);
+    }
+}
+
 /* SIMD / SWAR portable infrastructure
  *
  * Safety invariants (enforced across all paths):
