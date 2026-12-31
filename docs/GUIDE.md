@@ -20,8 +20,9 @@ they cover 90% of everyday use. Every complete program here (the ones starting w
 * [14. Checked mode: finding your mistakes](#14-checked-mode-finding-your-mistakes)
 * [15. Allocators and out-of-memory](#15-allocators-and-out-of-memory)
 * [16. C++](#16-c)
-* [17. Mistakes to avoid](#17-mistakes-to-avoid)
-* [18. Cheat sheet](#18-cheat-sheet)
+* [17. Small string sets (`mstr_set16`)](#17-small-string-sets-mstr_set16)
+* [18. Mistakes to avoid](#18-mistakes-to-avoid)
+* [19. Cheat sheet](#19-cheat-sheet)
 
 ---
 
@@ -303,6 +304,41 @@ dead.** `mstr_promote` is the same call under another name.
 Manual handles: `mstr_scope_enter()` and `mstr_scope_leave(&sc)` (safe to call twice). Prefer the `mstr_scope { }`
 block when you do not need to return something.
 
+### Returning several strings: `mstr_promote_n`
+
+When a child scope needs to return **multiple** strings (for example, parsed fields or `mstr_split` results
+copied into a caller-owned array), use `mstr_promote_n(&sc, vals, count)`:
+
+```c
+#include <stdio.h>
+#include "mstr.h"
+
+static void parse_pair(mstr line, mstr out[2])
+{
+    mstr_scope_t sc = mstr_scope_enter();
+    size_t eq = mstr_find(line, S("="));
+    mstr tmp = mstr_cat(S("unused-scratch-"), S("buffer-over-22-bytes"));
+    (void)tmp;
+    out[0] = mstr_upper(mstr_trim(mstr_slice(line, 0, eq)));
+    out[1] = mstr_trim(mstr_slice(line, eq + 1, mstr_len(line)));
+    mstr_promote_n(&sc, out, 2);                       // compacts out[0..1] into parent, closes sc
+}
+
+int main(void)
+{
+    mstr_scope {
+        mstr kv[2];
+        parse_pair(S("  long_configuration_key  =  long_configuration_value  "), kv);
+        printf("%s => %s\n", MSTR_CSTR(kv[0]), MSTR_CSTR(kv[1]));
+    }
+    return 0;
+}
+```
+
+`mstr_promote_n` leaves SSO, `STATIC`, box-view, and parent-scope entries untouched, merges overlapping or
+duplicate views in the child scope so they share storage, validates parent `mstr_scope_enter_sized` budgets,
+and closes `sc`.
+
 ### Sized scopes and peak-live budgets
 
 Use `mstr_scope_enter_sized(max_bytes)` to cap how many arena bytes a scope (and everything it calls) may hold
@@ -572,7 +608,8 @@ Up to 10 steps. To add your own function `myfn(mstr v, int k)`:
 ```
 
 **Warning:** each step discards everything allocated since the pipe began except the live value. Inside a pipe, do not
-keep any other value created there. Values that existed before the pipe are untouched.
+keep any other value created there. Queued pipelines (`MSTR_PIPE`) fail fast if a stray arena allocation happens
+mid-pipe, and calling `mstr_pipe_hop_` or `mstr_pipe_end_` on an already-ended `mstr_pipe_t` aborts immediately. Values that existed before the pipe are untouched.
 
 `MSTR_PIPE` needs GNU statement expressions (gcc, clang, clang-cl). Everywhere else use the explicit form
 with the same behaviour:
@@ -670,7 +707,14 @@ Also in checked mode: the first allocation in the implicit root scope prints a w
 
 A limit to know: a VIEW into a `mstr_box` is not tied to a scope, so checked mode cannot see "the box was freed
 but I still hold a view". Checked builds overwrite freed box bytes with `0xDD` so stale reads are obvious, and
-AddressSanitizer finds the rest.
+AddressSanitizer (`-DMSTR_SANITIZE=ON`) finds the rest. Under ASan, mstr also manually poisons rewound and
+cached arena chunks so stale reads into dead scopes are caught even without `-DMSTR_CHECKED`.
+
+For lighter release-mode protection, build with `-DMSTR_RELEASE_CHECKS=ON` to validate `MSTR_REGION`/`MSTR_VIEW`
+scope serials at `mstr_ptr` and ownership/escape boundaries (`mstr_cstr_p`, `mstr_own`, `mstr_share`, `mstr_promote`,
+`mstr_promote_n`, `mstr_unbox`, `mstr_box_free`, `mstr_scope_leave`) while skipping SSO and `STATIC` checks.
+`mstr_promote`, `mstr_own`, `mstr_share`, and `mstr_share_retain` are also marked `MSTR_NODISCARD` so ignoring
+their return values warns at compile time.
 
 ## 15. Allocators and out-of-memory
 
@@ -721,7 +765,8 @@ int main()
 * `mstr::Scope` is not copyable or movable. `scope.promote(v)` ends it early and returns `v` in the parent.
 * `mstr::Box` is move-only. `reset()` leaves a valid empty box.
 * A `std::string_view` of a *short* string points into the `mstr` variable itself, so do not keep it after
-  that variable goes away.
+  that variable goes away. On Clang, `mstr::data()`, `operator std::string_view()`, and `mstr::Box::view()`
+  are annotated with `[[clang::lifetimebound]]` to catch dangling views of temporaries and locals at compile time.
 * The type `mstr` in C++ is still a trivially-copyable 24-byte value. All the C functions and macros
   (`mstr_each`, `MSTR_PIPE`, ...) work from C++ too.
 * Why `mstr::Scope` and not a namespace: a namespace cannot share its name with the type `mstr`, so `Scope` and
@@ -783,15 +828,16 @@ int main(void)
 // transform            mstr_slice(s,b,e)  mstr_trim/ltrim/rtrim  mstr_cat  mstr_replace(_all)
 //                      mstr_upper/lower  mstr_repeat  mstr_join
 // loop                 mstr_each(tok,s,delim) { }   mstr_lines(line,s) { }   mstr_split(s,delim,&n)
-// scopes               mstr_scope { }   mstr_scope_t sc = mstr_scope_enter();  mstr_scope_leave(&sc);
-//                      mstr_scope_return(&sc, v)   mstr_promote(&sc, v)
+// scopes               mstr_scope { }   mstr_scope_t sc = mstr_scope_enter();  mstr_scope_enter_sized(max)
+//                      mstr_scope_leave(&sc);  mstr_scope_return(&sc, v)  mstr_promote(&sc, v)  mstr_promote_n(&sc, vals, n)
+//                      mstr_noalloc { }  mstr_scope_used()  mstr_scope_remaining()
 // C interop            MSTR_CSTR(s)   mstr_cstr_p(&s)
 // ownership            mstr_own  mstr_unbox  mstr_box_free  mstr_box_auto
 // threads              mstr_share  mstr_share_retain  mstr_share_release  mstr_share_get
 // pipeline             MSTR_PIPE(x, step, step(args), ...)
 // utf-8                mstr_u8_valid  mstr_u8_count  mstr_u8_slice  mstr_u8_each  mstr_u8_cp  mstr_u8_from_cp
 // config               mstr_set_allocator  mstr_set_oom_handler  mstr_thread_cleanup
-// debug                -DMSTR_CHECKED   MSTR_NO_ROOT_WARNING=1
+// debug                -DMSTR_CHECKED   -DMSTR_RELEASE_CHECKS   -DMSTR_SANITIZE=ON   MSTR_NO_ROOT_WARNING=1
 ```
 
 For why it is built this way, every design decision and where it departs from the original brief, read

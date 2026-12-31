@@ -1,4 +1,4 @@
-# mstr design (living document, current through M1)
+# mstr design (living document, current through M5 + Phase 1 lifetime safety)
 
 ## Concept
 Strings are immutable 24-byte values with no ownership. Lifetime lives in one
@@ -92,6 +92,22 @@ LONG   [ ptr:8 ][ len:8 ][ depth:2 | serial:5 ][ tag ]
   data living in older scopes pass through unchanged. If the destination
   chunk has no room, a chunk is taken from the detached pool so the source
   bytes are never recycled before the copy. `memmove` covers the overlap case.
+* **Batch promotion (`mstr_promote_n`):** promotes an array `vals[0..count-1]`
+  in place and closes `s`. Entries in `s` are sorted in arena order
+  `(chunk_idx, off, len)`, overlapping/adjacent/duplicate ranges are merged,
+  total compacted size is validated against parent `mstr_scope_enter_sized`
+  budgets before rewinding, ranges are moved in arena order (switching to a
+  fresh chunk if `round8` expansion of disjoint views would overlap a later
+  source range), and pointers are rebased (`MSTR_REGION` at range end,
+  `MSTR_VIEW` for interior slices).
+* **ASan manual arena poisoning:** when `__SANITIZE_ADDRESS__` or
+  `__has_feature(address_sanitizer)` is active, `src/mstr.c` poisons newly
+  allocated chunk data regions (`chunk_take`), unpoisons only the exact `n`
+  bytes returned by `arena_alloc`, unpoisons destination bytes before `memmove`
+  in `mstr_promote_` / `mstr_promote_n_` / `pipe_commit_at_`, poisons rewound
+  space and unused tails via `asan_poison_rewound_` after source reads finish,
+  poisons chunks placed on `freelist`, and unpoisons before `mm_free`. Compiles
+  to `((void)0)` in non-ASan builds.
 * **No-op results return the input:** `replace`/`replace_all` with no match or
   empty `from`, and `upper`/`lower` with nothing to change, return `s` itself
   with no allocation.
@@ -130,8 +146,21 @@ LONG   [ ptr:8 ][ len:8 ][ depth:2 | serial:5 ][ tag ]
   a dead scope or one with open inner scopes; slice/at bounds and length
   overflow abort in every build (see M1 decisions). The root scope warns once
   per thread when it allocates (silence with `MSTR_NO_ROOT_WARNING`).
-* **Test helpers must use real scope tags:** values fabricated by hand (as
-  `tests/test_m1.c` does) copy depth/serial from a live REGION.
+* **Opt-in release boundary checks (`-DMSTR_RELEASE_CHECKS`):** an optional
+  lightweight tier (`OFF` by default). `MSTR_SSO`, `MSTR_STATIC`, `mstr_len`,
+  and `mstr_eq_sso_` remain unchecked (0% overhead on SSO-heavy paths), while
+  `mstr_check_release_` validates scope depth/serial for `MSTR_REGION`/`MSTR_VIEW`
+  at `mstr_ptr` and ownership/escape boundaries (`mstr_cstr_p`, `mstr_own`,
+  `mstr_share`, `mstr_promote`, `mstr_promote_n`, `mstr_box_contains`), and
+  `mstr_unbox`, `mstr_box_contains`, `mstr_box_free`, and `mstr_scope_leave`
+  check null/freed-box/cross-thread state. Kept opt-in because checking
+  `mstr_ptr` adds ~6–9 ns on short 64B `REGION` predicates (`eq_p`, `lcp`).
+  Dangling `MSTR_VIEW_BOX_` dereferences after `mstr_box_free` are not checked
+  without `MSTR_CHECKED` quarantine.
+* **Static `MSTR_NODISCARD`:** `mstr_promote_`, `mstr_own`, `mstr_share`,
+  `mstr_share_retain`, and `mstr::Scope::promote` carry `MSTR_NODISCARD`
+  (`[[nodiscard]]` on C++17+/C23+, `__attribute__((warn_unused_result))` under
+  `MSTR_GNU_`, `_Check_return_` on MSVC, empty under `MSTR_NO_GNU_EXT`).
 * **Not yet covered:** box double free (needs `mstr_box`, M4) and the utf8 fuzz
   harness (needs the M5 UTF-8 layer).
 
@@ -217,9 +246,13 @@ LONG   [ ptr:8 ][ len:8 ][ depth:2 | serial:5 ][ tag ]
   the step. A stack of marks was also rejected: unspecified argument order lets a nested
   pipe's `begin` interleave with an outer one. The mark therefore lives in an explicit
   `mstr_pipe_t` object, and `MSTR_PIPE` creates one with a statement expression.
-* **Hazard (documented in the header and README):** each hop discards ALL arena data
-  allocated since `begin` except the live value. Keep nothing else created inside a pipe.
-  The property test computes its reference values before `begin` for exactly this reason.
+* **Pipeline guard:** queued `mstr_pipe_hop_` steps (`p->queued == 1`) verify via
+  `pipe_guard_mark_` that `t->cur` and `t->cur->used` match the pipeline
+  watermark (or `p->v`'s end after a mid-pipe flush), failing fast if a stray
+  arena allocation occurred mid-pipe. `mstr_pipe_end_`, `mstr_pipe_eq`, and
+  `mstr_pipe_find` clear `p->serial = 0` so post-close `hop_`/`end_` calls
+  abort immediately; because no sticky flag lives on `tstate`, early scope
+  exits and concurrent `mstr_pipe_t`s work without leaving guards stuck on.
 * **Step spelling:** steps are written without the value argument (`mstr_trim`,
   `mstr_replace(a, b)`), resolved by token pasting to adapter macros `MSTR_P_<name>`. This
   is what the preprocessor can do: the brief's `f3(args)` for an *arbitrary* `f3` needs the
@@ -240,6 +273,11 @@ LONG   [ ptr:8 ][ len:8 ][ depth:2 | serial:5 ][ tag ]
   copyable, standard-layout 24-byte value (static-asserted in `tests/test_cpp.cpp`).
 * `MSTR_CSTR(x)` in C++ is a temporary with `operator const char*`. Compound literals are
   not used anywhere C++ sees.
+* **C++ lifetime annotations:** `MSTR_LIFETIMEBOUND` (`[[clang::lifetimebound]]`
+  when `__has_cpp_attribute(clang::lifetimebound)` is true, empty elsewhere)
+  annotates `mstr::data()`, `mstr::operator std::string_view()`, and
+  `mstr::Box::view()`. `[[gsl::Pointer]]` is not used on `union mstr` because
+  Clang restricts `gsl::Pointer` to `struct` types.
 
 ### Allocation-free claims, measured
 * `mstr_each` allocated 0 bytes (asserted), but it is not faster than hand-written C; see

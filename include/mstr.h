@@ -800,12 +800,12 @@ inline mstr_cstr_ mstr_cstr_make_(mstr v)
 
 /* ---- member definitions (declared in the union above) ---- */
 inline size_t mstr::size() const { return mstr_len(*this); }
-inline const char *mstr::data() const { return mstr_ptr(this); }
+inline const char *mstr::data() const MSTR_LIFETIMEBOUND { return mstr_ptr(this); }
 inline char mstr::operator[](size_t i) const { return mstr_at_(*this, i, static_cast<const char *>(nullptr), 0); }
 inline bool mstr::operator==(const mstr &o) const { return mstr_eq_p(this, &o) != 0; }
 inline bool mstr::operator!=(const mstr &o) const { return mstr_eq_p(this, &o) == 0; }
 #ifdef MSTR_CXX17_
-inline mstr::operator std::string_view() const { return std::string_view(data(), size()); }
+inline mstr::operator std::string_view() const MSTR_LIFETIMEBOUND { return std::string_view(data(), size()); }
 inline mstr::operator std::string() const { return std::string(data(), size()); }
 inline bool mstr::operator==(std::string_view o) const { return std::string_view(data(), size()) == o; }
 inline mstr mstr::from(std::string_view v) { return mstr_from_n(v.data(), v.size()); }

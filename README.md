@@ -193,6 +193,8 @@ mstr make(mstr who) {                          // return a string out of a scope
     return mstr_scope_return(&sc, mstr_upper(tmp));   // ends the scope, value moves to the parent
 }
 
+/* Or promote several strings at once: mstr_promote_n(&sc, out, count); */
+
 mstr_box keep = mstr_own(s);                    // malloc'd copy that outlives scopes
 mstr v = mstr_unbox(&keep);                     // borrowed view
 mstr_box_free(&keep);                           // idempotent; or declare `mstr_box_auto keep = ...`
@@ -207,13 +209,20 @@ Also: `mstr_eq/cmp/rfind/contains/starts_with/ends_with`, `mstr_ltrim/rtrim`, `m
 * **In loops, open a scope per iteration.** Otherwise memory grows until the enclosing scope ends.
 * A REGION/VIEW must not outlive its scope. Compile with `-DMSTR_CHECKED` and every use of
   a dead string aborts with `string from scope entered at foo.c:42 used after it ended`.
-  Release builds ignore all of this at zero cost.
+  For lighter release-mode boundary checking, pass `-DMSTR_RELEASE_CHECKS=ON`.
+  Under AddressSanitizer (`-DMSTR_SANITIZE=ON`), rewound and cached arena chunks are manually
+  poisoned so stale reads fail immediately even in unchecked mode.
+* `mstr_promote`, `mstr_own`, `mstr_share`, and `mstr_share_retain` are marked `MSTR_NODISCARD`
+  so ignoring their return values warns at compile time.
+* In C++17, `mstr::data()`, `operator std::string_view()`, and `mstr::Box::view()` carry
+  `[[clang::lifetimebound]]` on Clang to diagnose dangling views of temporaries and locals.
 * Plain `mstr` values do not cross threads (checked mode catches it). Use `mstr_share`.
 * `break`/`continue` inside `mstr_scope` bind to the macro's own loop. On strict C / MSVC (no
   `cleanup` attribute) an early `return` or `break` skips the rewind; the enclosing scope reclaims the
   memory later. Nothing is corrupted.
 * Inside `MSTR_PIPE`/`mstr_pipe_*`, every step discards all arena data allocated since the pipe began
-  except the live value. Do not keep other values created inside a pipe.
+  except the live value. Do not keep other values created inside a pipe; queued pipelines and closed
+  `mstr_pipe_t` handles fail fast if misused.
 * A VIEW into a `mstr_box` is not tracked by scope serials: using it after the box is freed is
   undefined. Checked builds poison freed boxes and ASan finds the rest. See `docs/DESIGN.md`.
 * The core is byte oriented. `mstr_u8_*` is an optional UTF-8 layer: counting, iteration and slicing by
@@ -245,6 +254,7 @@ int main()
 ```sh
 cmake -S . -B build -DMSTR_SANITIZE=ON && cmake --build build && ctest --test-dir build   # ASan+UBSan
 cmake -S . -B build -DMSTR_CHECKED=ON ...        # checked mode
+cmake -S . -B build -DMSTR_RELEASE_CHECKS=ON ... # opt-in release boundary lifetime checks
 cmake -S . -B build -DMSTR_TSAN=ON ...           # ThreadSanitizer
 cmake -S . -B build -DMSTR_NO_SIMD=ON ...        # portable SWAR/scalar paths (no SIMD intrinsics)
 cmake -S . -B build -DMSTR_FUZZ=ON -DCMAKE_C_COMPILER=clang ...   # libFuzzer harnesses
@@ -261,20 +271,20 @@ Measured on an i5-11400H, gcc 16 `-O2` (`-DMSTR_LTO=OFF`), against vendored SDS 
 
 | trim + upper + replace on a 110-byte line | malloc calls/op | ns/op |
 |---|---:|---:|
-| hand-written C, fused loop | 1 | 20 |
-| hand-written C, step by step | 3 | 51 |
-| **mstr, fused transform** | **0** | 114 |
-| **mstr, nested calls** | **0** | 187 |
-| SDS (in place) | 1 | 192 |
-| **mstr, `MSTR_PIPE`** | **0** | 220 |
+| hand-written C, fused loop | 1 | 19 |
+| hand-written C, step by step | 3 | 50 |
+| **mstr, fused transform** | **0** | 61 |
+| **mstr, nested calls** | **0** | 90 |
+| SDS (in place) | 1 | 189 |
+| **mstr, `MSTR_PIPE`** | **0** | 361 |
 
 | split a 20-field CSV line, sum trimmed lengths | malloc calls/op | ns/op |
 |---|---:|---:|
 | hand-written C, pointer scan | 0 | 94 |
-| **mstr, `mstr_each` (lazy)** | **0** | 466 |
-| hand-written C, `strdup` each field | 21 | 509 |
-| **mstr, `mstr_split` (array)** | **0** | 531 |
-| SDS `sdssplitlen` | 24 | 1083 |
+| **mstr, `mstr_split` (array)** | **0** | 392 |
+| **mstr, `mstr_each` (lazy)** | **0** | 494 |
+| hand-written C, `strdup` each field | 21 | 543 |
+| SDS `sdssplitlen` | 24 | 1080 |
 
 **What this says:** mstr removes every `malloc`/`free` from these tasks (the arena is reclaimed by the scope).
 It is **not faster than careful pointer-scanning C**, which wins by ~5–9x on these micro-tasks, though
