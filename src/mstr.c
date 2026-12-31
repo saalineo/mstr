@@ -10,6 +10,23 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#if defined(__SANITIZE_ADDRESS__)
+#define MSTR_ASAN_ENABLED_ 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define MSTR_ASAN_ENABLED_ 1
+#endif
+#endif
+
+#ifdef MSTR_ASAN_ENABLED_
+#include <sanitizer/asan_interface.h>
+#define MSTR_ASAN_POISON_(addr, size)   ASAN_POISON_MEMORY_REGION((addr), (size))
+#define MSTR_ASAN_UNPOISON_(addr, size) ASAN_UNPOISON_MEMORY_REGION((addr), (size))
+#else
+#define MSTR_ASAN_POISON_(addr, size)   ((void)0)
+#define MSTR_ASAN_UNPOISON_(addr, size) ((void)0)
+#endif
+
 /* Architecture-specific SIMD feature detection.
  * SIMD is strictly optional: defining MSTR_NO_SIMD forces portable SWAR/scalar paths. */
 #if (defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__) || \
@@ -267,8 +284,8 @@ static uint32_t next_box_key(tstate *t)
 static void ts_free(tstate *t)
 {
     chunk *c;
-    while (t->cur) { c = t->cur; t->cur = c->prev; mm_free(c); }
-    while (t->freelist) { c = t->freelist; t->freelist = c->prev; mm_free(c); }
+    while (t->cur) { c = t->cur; t->cur = c->prev; MSTR_ASAN_UNPOISON_(cdata(c), c->cap); mm_free(c); }
+    while (t->freelist) { c = t->freelist; t->freelist = c->prev; MSTR_ASAN_UNPOISON_(cdata(c), c->cap); mm_free(c); }
     mm_free(t->frames);
 #ifdef MSTR_CHECKED
     { unsigned i; for (i = 0; i < QUAR_SIZE; i++) if (t->quar[i]) mm_free(t->quar[i]); }
@@ -316,10 +333,12 @@ static void release_list(tstate *t, chunk *list)
         chunk *c = list;
         list = c->prev;
         if (c->cap <= CHUNK_MAX && t->nfree < FREELIST_MAX) {
+            MSTR_ASAN_POISON_(cdata(c), c->cap);
             c->prev = t->freelist;
             t->freelist = c;
             t->nfree++;
         } else {
+            MSTR_ASAN_UNPOISON_(cdata(c), c->cap);
             mm_free(c);
         }
     }
@@ -339,6 +358,7 @@ static chunk *chunk_take(tstate *t, size_t need, chunk **pool)
         else if (cap < CHUNK_MAX) t->next_size = cap * 2;
         c = (chunk *)xmalloc(CHUNK_HDR + cap);
         c->cap = cap;
+        MSTR_ASAN_POISON_(cdata(c), c->cap);
     }
 found:
     c->prev = 0;
@@ -448,6 +468,7 @@ static void *arena_alloc(tstate *t, size_t n)
     p = cdata(c) + c->used;
     c->used += sz;
     t->live_bytes += sz;
+    MSTR_ASAN_UNPOISON_(p, n);
     return p;
 }
 
@@ -455,7 +476,7 @@ void *mstr_scope_alloc(size_t n) { return arena_alloc(ts_get(), n); }
 
 /* Rewind to a bookmark; returns the detached chunks (still intact) so that
  * promote can read from them before they are recycled. */
-static chunk *rewind_detach(tstate *t, chunk *b, size_t off)
+static chunk *rewind_detach(tstate *t, chunk *b, size_t off, size_t *old_used)
 {
     chunk *pool = 0;
     while (t->cur && t->cur != b) {
@@ -466,12 +487,35 @@ static chunk *rewind_detach(tstate *t, chunk *b, size_t off)
         pool = c;
     }
     if (t->cur != b) mstr_fail_(0, 0, "arena corrupted: scope bookmark not found");
+    if (old_used) *old_used = b ? b->used : 0;
     if (b) {
         assert(off <= b->used);
         t->live_bytes -= (b->used - off);
         b->used = off;
     }
     return pool;
+}
+
+/* Poison rewound space in the bookmark chunk and any unused tail of a fresh
+ * destination chunk after promote/pipe commit has finished reading sources. */
+static void asan_poison_rewound_(chunk *b, size_t boff, size_t old_used, chunk *dest_c, size_t sz)
+{
+#ifdef MSTR_ASAN_ENABLED_
+    if (dest_c == b) {
+        if (b && boff + sz < old_used) {
+            MSTR_ASAN_POISON_(cdata(b) + boff + sz, old_used - (boff + sz));
+        }
+    } else {
+        if (b && old_used > boff) {
+            MSTR_ASAN_POISON_(cdata(b) + boff, old_used - boff);
+        }
+        if (dest_c && sz < dest_c->cap) {
+            MSTR_ASAN_POISON_(cdata(dest_c) + sz, dest_c->cap - sz);
+        }
+    }
+#else
+    (void)b; (void)boff; (void)old_used; (void)dest_c; (void)sz;
+#endif
 }
 
 size_t mstr_debug_arena_used_(void)
@@ -707,6 +751,22 @@ void mstr_check_(const mstr *s)
     abort();
 }
 
+void mstr_check_release_(const mstr *s)
+{
+    unsigned st, d;
+    uint64_t ser;
+    tstate *t;
+    if (!s) mstr_fail_(0, 0, "mstr_check_release_: null pointer");
+    st = mstr_state(s);
+    if (st == MSTR_SSO || st == MSTR_STATIC || mstr_is_box_view_(s)) return;
+    ser = mstr_serial_(s);
+    if (ser == 0) return; /* VIEW into STATIC / shared / >128MB box: immortal */
+    d = mstr_depth_(s);
+    t = ts_get();
+    if (d <= t->depth && t->frames[d].serial == ser) return;
+    mstr_fail_(0, 0, "mstr: dangling or cross-thread string used after its scope ended");
+}
+
 /* Is `s` still the scope it claims to be on this thread's stack? */
 static int scope_live(const tstate *t, const mstr_scope_t *s)
 {
@@ -727,7 +787,7 @@ void mstr_scope_leave(mstr_scope_t *s)
     tstate *t;
     unsigned d;
     if (!s) {
-#ifdef MSTR_CHECKED
+#if defined(MSTR_CHECKED) || defined(MSTR_RELEASE_CHECKS)
         mstr_fail_(0, 0, "mstr_scope_leave: null pointer");
 #endif
         return;
@@ -735,7 +795,7 @@ void mstr_scope_leave(mstr_scope_t *s)
     if (!s->active) return;
     t = ts_get();
     if (!scope_live(t, s)) { /* an enclosing scope already unwound us */
-#ifdef MSTR_CHECKED
+#if defined(MSTR_CHECKED) || defined(MSTR_RELEASE_CHECKS)
         mstr_fail_(s->file, s->line,
                    "mstr_scope_leave: scope is not live on this thread (left on another thread, or already unwound)");
 #endif
@@ -749,7 +809,13 @@ void mstr_scope_leave(mstr_scope_t *s)
         }
     }
     s->active = 0;
-    release_list(t, rewind_detach(t, (chunk *)s->chunk, s->off));
+    {
+        chunk *b = (chunk *)s->chunk;
+        size_t old_used = 0;
+        chunk *pool = rewind_detach(t, b, s->off, &old_used);
+        asan_poison_rewound_(b, s->off, old_used, 0, 0);
+        release_list(t, pool);
+    }
     for (d = s->depth; d <= t->depth; d++) {
         t->frames[d].serial = 0;
         t->frames[d].strict = 0;
@@ -814,11 +880,13 @@ mstr mstr_promote_(mstr_scope_t *s, mstr v, const char *file, int line)
     unsigned st = mstr_state(&v);
     size_t n, sz;
     const char *p;
+    chunk *b = (chunk *)s->chunk;
+    size_t boff = s->off, old_used = 0;
     chunk *pool, *c;
     char *dest;
     if (!scope_live(t, s)) mstr_fail_(file, line, "mstr_promote: scope is not the live scope of this thread");
     if (t->depth != s->depth) mstr_fail_(file, line, "mstr_promote: scope has unclosed inner scopes");
-    MSTR_VALIDATE_(&v);
+    MSTR_VALIDATE_BOUNDARY_(&v);
     /* Nothing to copy if the bytes do not live in this scope's arena range. */
     if (st == MSTR_SSO || st == MSTR_STATIC || mstr_is_box_view_(&v) || mstr_serial_(&v) == 0 || mstr_depth_(&v) < s->depth) {
         mstr_scope_leave(s);
@@ -829,7 +897,7 @@ mstr mstr_promote_(mstr_scope_t *s, mstr v, const char *file, int line)
     sz = round8(add_(n, 1u));
     enforce_noalloc_(t, "mstr_promote");
     enforce_budget_at_(t, s->depth - 1u, sz, t->frames[s->depth].base_used, file, line, "mstr_promote");
-    pool = rewind_detach(t, (chunk *)s->chunk, s->off); /* source bytes stay intact */
+    pool = rewind_detach(t, b, boff, &old_used); /* source bytes stay intact */
     s->active = 0;
     t->frames[s->depth].serial = 0;
     t->frames[s->depth].strict = 0;
@@ -844,12 +912,190 @@ mstr mstr_promote_(mstr_scope_t *s, mstr v, const char *file, int line)
         t->cur = c = nc;
     }
     dest = cdata(c) + c->used;
+    MSTR_ASAN_UNPOISON_(dest, add_(n, 1u));
     memmove(dest, p, n); /* may overlap the source (same chunk, shifting down) */
     dest[n] = '\0';
     c->used += sz;
     t->live_bytes += sz;
+    asan_poison_rewound_(b, boff, old_used, c, sz);
     release_list(t, pool);
     return mstr_make_long_(MSTR_REGION, dest, n, t->depth, t->frames[t->depth].serial);
+}
+
+typedef struct promote_item_ {
+    size_t orig_idx;
+    size_t chunk_idx;
+    size_t off;
+    size_t len;
+    size_t range_idx;
+} promote_item_;
+
+typedef struct promote_range_ {
+    size_t chunk_idx;
+    size_t start;
+    size_t end;
+    chunk *src_chunk;
+    char *dest;
+} promote_range_;
+
+static int needs_promote_(const mstr_scope_t *s, const mstr *v)
+{
+    unsigned st = mstr_state(v);
+    return st != MSTR_SSO && st != MSTR_STATIC && !mstr_is_box_view_(v) &&
+           mstr_serial_(v) != 0 && mstr_depth_(v) >= s->depth;
+}
+
+static int cmp_promote_item_(const void *a, const void *b)
+{
+    const promote_item_ *x = (const promote_item_ *)a;
+    const promote_item_ *y = (const promote_item_ *)b;
+    if (x->chunk_idx != y->chunk_idx) return (x->chunk_idx < y->chunk_idx) ? -1 : 1;
+    if (x->off != y->off) return (x->off < y->off) ? -1 : 1;
+    if (x->len != y->len) return (x->len < y->len) ? -1 : 1;
+    return (x->orig_idx < y->orig_idx) ? -1 : (x->orig_idx > y->orig_idx);
+}
+
+void mstr_promote_n_(mstr_scope_t *s, mstr *vals, size_t count, const char *file, int line)
+{
+    tstate *t = ts_get();
+    chunk *b = (chunk *)s->chunk;
+    size_t boff = s->off, old_used = 0;
+    size_t i, k, n_prom = 0, nchunks = 0, nr = 0, total_sz = 0;
+    promote_item_ stack_items[32], *items = stack_items;
+    promote_range_ stack_ranges[32], *ranges = stack_ranges;
+    chunk *stack_chunks[16], **chunks = stack_chunks;
+    chunk *c, *pool;
+
+    if (!scope_live(t, s)) mstr_fail_(file, line, "mstr_promote_n: scope is not the live scope of this thread");
+    if (t->depth != s->depth) mstr_fail_(file, line, "mstr_promote_n: scope has unclosed inner scopes");
+    if (count > 0 && !vals) mstr_fail_(file, line, "mstr_promote_n: null values array");
+    for (i = 0; i < count; i++) {
+        MSTR_VALIDATE_BOUNDARY_(&vals[i]);
+        if (needs_promote_(s, &vals[i])) n_prom++;
+    }
+    if (n_prom == 0) {
+        mstr_scope_leave(s);
+        return;
+    }
+
+    for (c = t->cur; c != b; c = c->prev) nchunks++;
+    nchunks++; /* include bookmark chunk b (or NULL if b == NULL, though n_prom > 0 implies t->cur != NULL) */
+    if (nchunks > 16) chunks = (chunk **)xmalloc(mul_(nchunks, sizeof(chunk *)));
+    {
+        size_t idx = nchunks - 1u;
+        for (c = t->cur; c != b; c = c->prev) chunks[idx--] = c;
+        chunks[0] = b;
+    }
+
+    if (n_prom > 32) {
+        items = (promote_item_ *)xmalloc(mul_(n_prom, sizeof(promote_item_)));
+        ranges = (promote_range_ *)xmalloc(mul_(n_prom, sizeof(promote_range_)));
+    }
+
+    k = 0;
+    for (i = 0; i < count; i++) {
+        const char *p;
+        size_t ci;
+        if (!needs_promote_(s, &vals[i])) continue;
+        p = mstr_ptr(&vals[i]);
+        for (ci = 0; ci < nchunks; ci++) {
+            chunk *ch = chunks[ci];
+            const char *lo, *hi;
+            if (!ch) continue;
+            lo = cdata(ch) + (ci == 0 ? boff : 0);
+            hi = cdata(ch) + ch->used;
+            if ((uintptr_t)p >= (uintptr_t)lo && (uintptr_t)p < (uintptr_t)hi) {
+                items[k].orig_idx = i;
+                items[k].chunk_idx = ci;
+                items[k].off = (size_t)(p - cdata(ch));
+                items[k].len = mstr_len(vals[i]);
+                items[k].range_idx = 0;
+                k++;
+                break;
+            }
+        }
+        if (ci == nchunks) mstr_fail_(file, line, "mstr_promote_n: value pointer outside scope arena");
+    }
+
+    qsort(items, n_prom, sizeof(promote_item_), cmp_promote_item_);
+
+    for (k = 0; k < n_prom; ) {
+        size_t ci = items[k].chunk_idx;
+        size_t r_start = items[k].off;
+        size_t r_end = items[k].off + items[k].len;
+        items[k].range_idx = nr;
+        k++;
+        while (k < n_prom && items[k].chunk_idx == ci && items[k].off <= r_end) {
+            size_t e = items[k].off + items[k].len;
+            if (e > r_end) r_end = e;
+            items[k].range_idx = nr;
+            k++;
+        }
+        ranges[nr].chunk_idx = ci;
+        ranges[nr].start = r_start;
+        ranges[nr].end = r_end;
+        ranges[nr].src_chunk = chunks[ci];
+        ranges[nr].dest = 0;
+        total_sz = add_(total_sz, round8(add_(r_end - r_start, 1u)));
+        nr++;
+    }
+
+    enforce_noalloc_(t, "mstr_promote_n");
+    enforce_budget_at_(t, s->depth - 1u, total_sz, t->frames[s->depth].base_used, file, line, "mstr_promote_n");
+
+    pool = rewind_detach(t, b, boff, &old_used);
+    s->active = 0;
+    t->frames[s->depth].serial = 0;
+    t->frames[s->depth].strict = 0;
+    t->frames[s->depth].base_used = 0;
+    t->frames[s->depth].budget = 0;
+    t->frames[s->depth].bounded = 0;
+    t->depth = s->depth - 1u;
+
+    for (i = 0; i < nr; i++) {
+        size_t r_len = ranges[i].end - ranges[i].start;
+        size_t sz = round8(add_(r_len, 1u));
+        const char *src = cdata(ranges[i].src_chunk) + ranges[i].start;
+        char *dest;
+        int need_new;
+        c = t->cur;
+        need_new = (!c || c->cap - c->used < sz);
+        if (!need_new && c == b && i + 1u < nr && ranges[i + 1u].chunk_idx == 0 &&
+            b->used + sz > ranges[i + 1u].start) {
+            need_new = 1;
+        }
+        if (need_new) {
+            chunk *nc = chunk_take(t, sz, 0);
+            nc->prev = c;
+            t->cur = c = nc;
+        }
+        dest = cdata(c) + c->used;
+        MSTR_ASAN_UNPOISON_(dest, add_(r_len, 1u));
+        memmove(dest, src, r_len);
+        dest[r_len] = '\0';
+        c->used += sz;
+        t->live_bytes += sz;
+        ranges[i].dest = dest;
+    }
+
+    for (k = 0; k < n_prom; k++) {
+        promote_item_ *it = &items[k];
+        promote_range_ *rg = &ranges[it->range_idx];
+        char *new_p = rg->dest + (it->off - rg->start);
+        unsigned st = (it->off + it->len == rg->end) ? MSTR_REGION : MSTR_VIEW;
+        vals[it->orig_idx] = mstr_make_long_(st, new_p, it->len, t->depth, t->frames[t->depth].serial);
+    }
+
+    if (b && b->used < old_used) {
+        MSTR_ASAN_POISON_(cdata(b) + b->used, old_used - b->used);
+    }
+    release_list(t, pool);
+
+    if (chunks != stack_chunks) mm_free(chunks);
+    if (items != stack_items) {
+        mm_free(items);
+        mm_free(ranges);
+    }
 }
 
 /* SIMD / SWAR portable infrastructure
@@ -3712,7 +3958,7 @@ mstr_box mstr_own(mstr s)
 
 mstr mstr_unbox(const mstr_box *b)
 {
-#ifdef MSTR_CHECKED
+#if defined(MSTR_CHECKED) || defined(MSTR_RELEASE_CHECKS)
     if (!b) mstr_fail_(0, 0, "mstr_unbox: null pointer");
 #endif
     switch (b->kind) {
@@ -3745,12 +3991,12 @@ mstr mstr_unbox(const mstr_box *b)
         return mstr_make_box_view_(b->ptr, b->len, h.key, 0);
     }
     case BOX_FREED:
-#ifdef MSTR_CHECKED
+#if defined(MSTR_CHECKED) || defined(MSTR_RELEASE_CHECKS)
         mstr_fail_(0, 0, "mstr_unbox: the box was already freed");
 #endif
         return mstr_empty();
     default:
-#ifdef MSTR_CHECKED
+#if defined(MSTR_CHECKED) || defined(MSTR_RELEASE_CHECKS)
         mstr_fail_(0, 0, "mstr_unbox: invalid or uninitialized box");
 #endif
         return mstr_empty();
@@ -3759,9 +4005,11 @@ mstr mstr_unbox(const mstr_box *b)
 
 void mstr_box_free(mstr_box *b)
 {
-#ifdef MSTR_CHECKED
+#if defined(MSTR_CHECKED) || defined(MSTR_RELEASE_CHECKS)
     if (!b) mstr_fail_(0, 0, "mstr_box_free: null pointer");
     if (b->kind > BOX_FREED) mstr_fail_(0, 0, "mstr_box_free: invalid or uninitialized box");
+#endif
+#ifdef MSTR_CHECKED
     if (b->kind == BOX_HEAP && (!b->ptr || b->len <= MSTR_SSO_MAX))
         mstr_fail_(0, 0, "mstr_box_free: corrupted heap box metadata");
 #endif
@@ -3841,10 +4089,10 @@ mstr mstr_share_get(const mstr_shared *sh)
 int mstr_box_contains(const mstr_box *b, mstr needle)
 {
     size_t nl;
-#ifdef MSTR_CHECKED
+#if defined(MSTR_CHECKED) || defined(MSTR_RELEASE_CHECKS)
     if (!b) mstr_fail_(0, 0, "mstr_box_contains: null pointer");
 #endif
-    MSTR_VALIDATE_(&needle);
+    MSTR_VALIDATE_BOUNDARY_(&needle);
     nl = mstr_len(needle);
     switch (b->kind) {
     case BOX_EMPTY:
@@ -3885,12 +4133,12 @@ int mstr_box_contains(const mstr_box *b, mstr needle)
         return raw_find(b->ptr, b->len, mstr_ptr(&needle), nl) != MSTR_NPOS;
     }
     case BOX_FREED:
-#ifdef MSTR_CHECKED
+#if defined(MSTR_CHECKED) || defined(MSTR_RELEASE_CHECKS)
         mstr_fail_(0, 0, "mstr_box_contains: the box was already freed");
 #endif
         return 0;
     default:
-#ifdef MSTR_CHECKED
+#if defined(MSTR_CHECKED) || defined(MSTR_RELEASE_CHECKS)
         mstr_fail_(0, 0, "mstr_box_contains: invalid or uninitialized box");
 #endif
         return 0;
@@ -5513,17 +5761,18 @@ static mstr pipe_commit_at_(tstate *t, chunk **mark_chunk, size_t *mark_off, mst
 {
     chunk *b = *mark_chunk, *c, *pool;
     unsigned st = mstr_state(&r);
-    size_t n = 0, sz;
+    size_t n = 0, sz, boff = *mark_off, old_used = 0;
     const char *src = 0;
     char *dest;
     int copy = 0;
     if ((st == MSTR_REGION || st == MSTR_VIEW) && !mstr_is_box_view_(&r) && mstr_serial_(&r) != 0) {
         src = mstr_ptr(&r);
         n = mstr_len(r);
-        copy = above_mark(t, b, *mark_off, src);
+        copy = above_mark(t, b, boff, src);
     }
-    pool = rewind_detach(t, b, *mark_off); /* drops the dead input and all step temporaries */
+    pool = rewind_detach(t, b, boff, &old_used); /* drops the dead input and all step temporaries */
     if (!copy) { /* SSO, STATIC, or bytes that live below the mark: nothing to keep */
+        asan_poison_rewound_(b, boff, old_used, 0, 0);
         release_list(t, pool);
         return r;
     }
@@ -5539,10 +5788,12 @@ static mstr pipe_commit_at_(tstate *t, chunk **mark_chunk, size_t *mark_off, mst
         *mark_off = 0;
     }
     dest = cdata(c) + c->used;
+    MSTR_ASAN_UNPOISON_(dest, add_(n, 1u));
     if (dest != src) memmove(dest, src, n); /* overlap-safe; the source stays intact in `pool` until now */
     dest[n] = '\0';
     c->used += sz;
     t->live_bytes += sz;
+    asan_poison_rewound_(b, boff, old_used, c, sz);
     release_list(t, pool);
     return mstr_make_long_(MSTR_REGION, dest, n, t->depth, t->frames[t->depth].serial);
 }
@@ -6504,20 +6755,40 @@ mstr mstr_pipe_flush_(mstr_pipe_t *p)
     return p->v;
 }
 
+static void pipe_guard_mark_(const tstate *t, const mstr_pipe_t *p, const char *fn)
+{
+    const chunk *bm = (const chunk *)p->chunk;
+    size_t boff = p->off;
+    size_t prev_end = boff;
+    size_t cur_used = t->cur ? t->cur->used : 0u;
+    if ((mstr_state(&p->v) == MSTR_REGION || mstr_state(&p->v) == MSTR_VIEW) &&
+        !mstr_is_box_view_(&p->v) && mstr_serial_(&p->v) != 0 &&
+        above_mark(t, bm, boff, mstr_ptr(&p->v))) {
+        prev_end = (size_t)(mstr_ptr(&p->v) - cdata((chunk *)bm)) + round8(add_(mstr_len(p->v), 1u));
+    }
+    if (t->cur != bm || cur_used != prev_end) {
+        char msg[192];
+        snprintf(msg, sizeof msg,
+                 "%s: arena allocation occurred inside active pipeline (would be silently invalidated)", fn);
+        mstr_fail_(0, 0, msg);
+    }
+}
+
 mstr mstr_pipe_hop_(mstr_pipe_t *p, mstr r)
 {
     tstate *t = ts_get();
     chunk *bm;
     size_t boff;
     pipe_validate_scope_(t, p, "mstr_pipe_hop_");
+    bm = (chunk *)p->chunk;
+    boff = p->off;
     if (p->queued) {
+        pipe_guard_mark_(t, p, "mstr_pipe_hop_");
         p->queued = 0;
         return p->v;
     }
     p->nops = 0;
     MSTR_VALIDATE_(&r);
-    bm = (chunk *)p->chunk;
-    boff = p->off;
     p->v = pipe_commit_at_(t, &bm, &boff, r, "mstr_pipe_hop_");
     p->chunk = bm;
     p->off = boff;
@@ -6527,9 +6798,11 @@ mstr mstr_pipe_hop_(mstr_pipe_t *p, mstr r)
 mstr mstr_pipe_end_(mstr_pipe_t *p)
 {
     tstate *t = ts_get();
+    mstr res;
     pipe_validate_scope_(t, p, "mstr_pipe_end_");
-    if (p->nops > 0u) return mstr_pipe_flush_(p);
-    return p->v;
+    res = (p->nops > 0u) ? mstr_pipe_flush_(p) : p->v;
+    p->serial = 0;
+    return res;
 }
 
 static void pipe_repl_init_stages_(pipe_repl_stage *stages, const mstr_xf_op *ops, unsigned count)
@@ -6628,7 +6901,9 @@ static int pipe_is_repl_tail_(const mstr_xf_op *ops, unsigned idx, unsigned nops
 
 static void pipe_rewind_temp_(tstate *t, chunk *bm, size_t boff)
 {
-    chunk *pool = rewind_detach(t, bm, boff);
+    size_t old_used = 0;
+    chunk *pool = rewind_detach(t, bm, boff, &old_used);
+    asan_poison_rewound_(bm, boff, old_used, 0, 0);
     release_list(t, pool);
 }
 
@@ -6837,6 +7112,7 @@ int mstr_pipe_eq(mstr_pipe_t *p, mstr target)
     eq = mstr_xf_eq(p->v, p->ops, p->nops, target);
     p->nops = 0u;
     p->queued = 0;
+    p->serial = 0;
     pipe_rewind_temp_(t, bm, boff);
     return eq;
 }
@@ -6853,6 +7129,7 @@ size_t mstr_pipe_find(mstr_pipe_t *p, mstr needle)
     pos = mstr_xf_find(p->v, p->ops, p->nops, needle);
     p->nops = 0u;
     p->queued = 0;
+    p->serial = 0;
     pipe_rewind_temp_(t, bm, boff);
     return pos;
 }
@@ -6869,7 +7146,7 @@ const char *mstr_cstr_p(const mstr *s)
     const char *p;
     mstr r;
     char *d;
-    MSTR_VALIDATE_(s);
+    MSTR_VALIDATE_BOUNDARY_(s);
     st = mstr_state(s);
     if (st != MSTR_VIEW) return mstr_ptr(s); /* SSO, REGION, STATIC are NUL-terminated */
     n = mstr_len(*s);

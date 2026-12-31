@@ -42,6 +42,27 @@ extern "C" {
 #define MSTR_NORETURN
 #endif
 
+#if defined(MSTR_CXX17_)
+#define MSTR_NODISCARD [[nodiscard]]
+#elif defined(MSTR_GNU_)
+#define MSTR_NODISCARD __attribute__((warn_unused_result))
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L
+#define MSTR_NODISCARD [[nodiscard]]
+#elif defined(_MSC_VER)
+#define MSTR_NODISCARD _Check_return_
+#else
+#define MSTR_NODISCARD
+#endif
+
+#if defined(__cplusplus) && defined(__has_cpp_attribute)
+#if __has_cpp_attribute(clang::lifetimebound)
+#define MSTR_LIFETIMEBOUND [[clang::lifetimebound]]
+#endif
+#endif
+#ifndef MSTR_LIFETIMEBOUND
+#define MSTR_LIFETIMEBOUND
+#endif
+
 /* 24 bytes, alignment 8 (the uint64_t member only provides alignment;
  * fields are accessed with memcpy / byte indices, never typed pointers). */
 typedef union mstr {
@@ -54,12 +75,12 @@ typedef union mstr {
     class Scope;
     class Box;
     size_t size() const;
-    const char *data() const; /* SSO: points INTO this object */
+    const char *data() const MSTR_LIFETIMEBOUND; /* SSO: points INTO this object */
     char operator[](size_t i) const; /* bounds-checked, aborts */
     bool operator==(const union mstr &o) const;
     bool operator!=(const union mstr &o) const;
 #ifdef MSTR_CXX17_
-    operator std::string_view() const;          /* implicit; SSO views point into *this */
+    operator std::string_view() const MSTR_LIFETIMEBOUND; /* implicit; SSO views point into *this */
     explicit operator std::string() const;
     bool operator==(std::string_view o) const;
     static union mstr from(std::string_view v); /* copies: SSO, else REGION in the current scope */
@@ -92,10 +113,20 @@ MSTR_NORETURN void mstr_fail_(const char *file, int line, const char *msg);
  * use-after-free. Always defined; only called automatically when MSTR_CHECKED
  * is set. */
 void mstr_check_(const mstr *s);
+void mstr_check_release_(const mstr *s);
 #ifdef MSTR_CHECKED
 #define MSTR_VALIDATE_(sp) mstr_check_(sp)
+#define MSTR_VALIDATE_BOUNDARY_(sp) mstr_check_(sp)
+#elif defined(MSTR_RELEASE_CHECKS)
+#define MSTR_VALIDATE_(sp) ((void)0)
+#define MSTR_VALIDATE_BOUNDARY_(sp)                                                    \
+    do {                                                                               \
+        unsigned mstr_st_ = mstr_state(sp);                                            \
+        if (mstr_st_ != MSTR_SSO && mstr_st_ != MSTR_STATIC) mstr_check_release_(sp);  \
+    } while (0)
 #else
 #define MSTR_VALIDATE_(sp) ((void)0)
+#define MSTR_VALIDATE_BOUNDARY_(sp) ((void)0)
 #endif
 
 static inline unsigned mstr_state(const mstr *s) { return (unsigned)(s->b[MSTR_TAG_] & 3u); }
@@ -122,6 +153,9 @@ static inline const char *mstr_ptr(const mstr *s)
     const char *p;
     MSTR_VALIDATE_(s);
     if (mstr_state(s) == MSTR_SSO) return (const char *)s->b;
+#if !defined(MSTR_CHECKED) && defined(MSTR_RELEASE_CHECKS)
+    if (mstr_state(s) != MSTR_STATIC) mstr_check_release_(s);
+#endif
     memcpy(&p, s->b, sizeof p);
     return p;
 }
@@ -360,9 +394,16 @@ size_t mstr_scope_remaining(void);
  * already lives in an older scope are returned unchanged; otherwise the bytes
  * are memmove'd down to the child's bookmark. After this the scope is closed
  * (a later leave is a no-op) and every other value created inside is dead. */
-mstr mstr_promote_(mstr_scope_t *s, mstr v, const char *file, int line);
+MSTR_NODISCARD mstr mstr_promote_(mstr_scope_t *s, mstr v, const char *file, int line);
 #define mstr_promote(s, v) mstr_promote_((s), (v), MSTR_LOC_)
 #define mstr_scope_return(s, v) mstr_promote((s), (v))
+
+/* Ends the scope AND promotes vals[0..count-1] into the parent scope in place.
+ * SSO/STATIC/box-view/parent-scope entries are left unchanged; arena entries in
+ * this scope are merged (overlapping/adjacent/duplicate views share storage),
+ * moved in arena order, and rebased. After this the scope is closed. */
+void mstr_promote_n_(mstr_scope_t *s, mstr *vals, size_t count, const char *file, int line);
+#define mstr_promote_n(s, vals, count) mstr_promote_n_((s), (vals), (count), MSTR_LOC_)
 
 /* Raw 8-byte-aligned bytes in the current scope (uninitialised). */
 void *mstr_scope_alloc(size_t n);
@@ -538,7 +579,7 @@ typedef struct mstr_box {
     unsigned kind; /* 0 empty, 1 small, 2 heap, 3 freed */
 } mstr_box;
 
-mstr_box mstr_own(mstr s);             /* copies; does not consume s */
+MSTR_NODISCARD mstr_box mstr_own(mstr s);             /* copies; does not consume s */
 mstr mstr_unbox(const mstr_box *b);    /* SSO copy, or a VIEW into the box buffer */
 int mstr_box_contains(const mstr_box *b, mstr needle);
 void mstr_box_free(mstr_box *b);       /* idempotent */
@@ -555,8 +596,8 @@ void mstr_box_free(mstr_box *b);       /* idempotent */
  * valid on any thread, but only while that thread holds a reference. Plain
  * REGION/VIEW values tied to a scope must never cross threads. */
 typedef struct mstr_shared mstr_shared;
-mstr_shared *mstr_share(mstr s);
-mstr_shared *mstr_share_retain(mstr_shared *sh); /* returns sh */
+MSTR_NODISCARD mstr_shared *mstr_share(mstr s);
+MSTR_NODISCARD mstr_shared *mstr_share_retain(mstr_shared *sh); /* returns sh */
 void mstr_share_release(mstr_shared *sh);
 mstr mstr_share_get(const mstr_shared *sh);      /* SSO copy or VIEW */
 int mstr_shared_contains(const mstr_shared *sh, mstr needle);

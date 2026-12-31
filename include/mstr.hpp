@@ -37,7 +37,7 @@ public:
     Scope &operator=(const Scope &) = delete;
 
     // Ends this scope now and returns `v` valid in the parent scope.
-    mstr promote(mstr v) { return mstr_promote_(&s_, v, nullptr, 0); }
+    MSTR_NODISCARD mstr promote(mstr v) { return mstr_promote_(&s_, v, nullptr, 0); }
 
 private:
     mstr_scope_t s_;
@@ -62,7 +62,7 @@ public:
     ~Box() { mstr_box_free(&b_); }
 
     // Borrowed view: valid until this Box is freed, moved from, or destroyed.
-    mstr view() const { return mstr_unbox(&b_); }
+    mstr view() const MSTR_LIFETIMEBOUND { return mstr_unbox(&b_); }
     // Frees the buffer and leaves a valid, empty Box (not the C "freed" state, which
     // checked builds treat as use-after-free).
     void reset() noexcept
